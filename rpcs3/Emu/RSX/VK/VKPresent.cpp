@@ -2604,6 +2604,11 @@ bool VKGSRender::present_frame(const rsx::display_flip_info_t& info)
 	else if (zerofg_scaling == output_scaling_mode::fsr)
 		zerofg_upscaler = 3;
 #endif
+#if defined(__ANDROID__) || (defined(__APPLE__) && TARGET_OS_IPHONE)
+	// The RetroArch preset too: the Post runs it with librashader on device B, on every output.
+	if (zerofg_scaling == output_scaling_mode::shader)
+		zerofg_upscaler = 4;
+#endif
 	VKZeroFG::GameFrame::OutputPath zerofg_output_path;
 	zerofg_output_path.gamma = avconfig.gamma;
 	zerofg_output_path.full_rgb = g_cfg.video.full_rgb_range_output.get();
@@ -3185,6 +3190,11 @@ bool VKGSRender::present_frame(const rsx::display_flip_info_t& info)
 			zerofg_frame.upscaler = zerofg_upscaler;
 			// As sgsr_pass.cpp: Qualcomm's edge_sharpness is 0..2, one percent of the slider worth 0.01.
 			zerofg_frame.upscaler_sharpness = g_cfg.video.sgsr_sharpening_intensity * 0.01f;
+			if (zerofg_upscaler == 4)
+			{
+				zerofg_frame.shader_preset = g_cfg.video.shader_preset_path.to_string();
+				zerofg_frame.shader_scale = static_cast<u32>(g_cfg.video.shader_preset_scale.get());
+			}
 			zerofg_frame.game_width = zerofg_game_w;
 			zerofg_frame.game_height = zerofg_game_h;
 			zerofg_frame.resolution_scale = zerofg_game_scale;

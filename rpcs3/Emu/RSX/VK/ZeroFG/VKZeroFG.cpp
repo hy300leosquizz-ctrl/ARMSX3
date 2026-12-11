@@ -103,6 +103,21 @@ using ImDrawIdx = u16;
 #else
 #include <android/native_window.h>
 #endif
+
+// The renderer's RetroArch shader chains (upscalers/librashader_pass.h), which the Post runs on device B too: the
+// same permissive loader header, which dlopen()s librashader.so at runtime (its licensing note is there).
+#define ZEROFG_POST_LIBRASHADER 1
+#define LIBRA_RUNTIME_VULKAN
+#ifdef __clang__
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wold-style-cast"
+#pragma clang diagnostic ignored "-Wcast-qual"
+#pragma clang diagnostic ignored "-Wunused-function"
+#endif
+#include <librashader_ld.h>
+#ifdef __clang__
+#pragma clang diagnostic pop
+#endif
 #else
 #define ZEROFG_WITH_HOST_KIT 0
 #endif
@@ -447,6 +462,10 @@ namespace VKZeroFG
 				// [scaled] (through fsr_rcas_set).
 				OwnedImage fsr_easu;
 				VkDescriptorSet fsr_rcas_set = VK_NULL_HANDLE;
+				// The renderer's RetroArch shader chain: its picture of the input, the draw rectangle's size (smaller at
+				// the preset's resolution), which the draw then samples.
+				OwnedImage shader_out;
+				bool shader_out_written = false;
 				// The overlay's vertices, indices and texture uploads for this job, mapped. Rewritten
 				// only when the job is recorded again, after its last submission completed.
 				VkBuffer overlay_buffer = VK_NULL_HANDLE;
@@ -492,6 +511,14 @@ namespace VKZeroFG
 			VkDescriptorPool scale_pool = VK_NULL_HANDLE;
 			std::array<VkShaderModule, 4> scale_modules = {};
 			std::array<VkPipeline, 4> scale_pipelines = {};
+#ifdef ZEROFG_POST_LIBRASHADER
+			// The renderer's RetroArch preset as a filter chain of device B's own (PrepareShaderChain): built on first use,
+			// rebuilt when the preset changes. A preset that failed is not tried again until it changes.
+			libra_vk_filter_chain_t shader_chain = nullptr;
+			std::string shader_preset;
+			std::string shader_failed;
+			u64 shader_frame_count = 0;
+#endif
 			// The overlay: ImGui's pipeline over the frame, and its textures. Without them (they
 			// failed to build) the Post draws the frame alone.
 			VkShaderModule overlay_vertex = VK_NULL_HANDLE;
@@ -692,6 +719,9 @@ namespace VKZeroFG
 		// Post to run the same on every output. Under s_paint_mutex.
 		u32 s_upscaler = 0;
 		float s_upscaler_sharpness = 1.0f;
+		// The RetroArch preset of the newest frame and its resolution (GameFrame::shader_preset, shader_scale).
+		std::string s_shader_preset;
+		u32 s_shader_scale = 100;
 		// The renderer's video-out calibration for the newest frame (GameFrame::output_path): its gamma and
 		// whether the output is limited RGB, which the Post applies after sampling. Under s_paint_mutex.
 		float s_gamma = 1.0f;
@@ -1990,6 +2020,89 @@ namespace VKZeroFG
 			context.scale_set_layout = VK_NULL_HANDLE;
 		}
 
+#ifdef ZEROFG_POST_LIBRASHADER
+		/// librashader, loaded once as the renderer loads it; instance_loaded is false without librashader.so.
+		const libra_instance_t& LibrashaderApi()
+		{
+			static const libra_instance_t instance = librashader_load_instance();
+			return instance;
+		}
+
+		/// Device B's chain, after the jobs that ran it: device B drained (DestroyPost), or its queue idled for a new preset.
+		void DestroyShaderChain(PostContext& context)
+		{
+			if (context.shader_chain)
+				LibrashaderApi().vk_filter_chain_free(&context.shader_chain);
+			context.shader_chain = nullptr;
+			context.shader_preset.clear();
+			for (PostContext::Job& job : context.jobs)
+			{
+				job.shader_out.Destroy(s_state.kit_device_b.get());
+				job.shader_out_written = false;
+			}
+		}
+
+		/// The renderer's RetroArch preset as a filter chain of device B's own, as librashader_pass.h builds the renderer's.
+		/// False without one: no librashader.so, no preset, or it failed to load or build, which is remembered until the
+		/// preset changes. The Post then draws the frame filtered, as the renderer's fallback blit does.
+		bool PrepareShaderChain(PostContext& context, const std::string& preset_path)
+		{
+			if (context.shader_chain && context.shader_preset == preset_path && preset_path != context.shader_failed)
+				return true;
+			State& s = s_state;
+			const VulkanDevice* const device = s.kit_device_b.get();
+			if (context.shader_chain)
+			{
+				// Another preset, or this one failed in a frame: the jobs in flight still run the chain.
+				{
+					const VulkanDevice::Queue::Acquisition queue =
+						device->AcquireQueue(device->queue_family_graphics_compute(), device->queue_index_zerofg_presenter());
+					device->functions().vkQueueWaitIdle(queue.queue());
+				}
+				DestroyShaderChain(context);
+			}
+			if (preset_path.empty() || preset_path == context.shader_failed || !LibrashaderApi().instance_loaded)
+				return false;
+			libra_shader_preset_t preset = nullptr;
+			if (LibrashaderApi().preset_create(preset_path.c_str(), &preset) || !preset)
+			{
+				ERROR_LOG("ZeroFG: the Post could not load the RetroArch preset '{}'; it draws the frame without it.", preset_path);
+				context.shader_failed = preset_path;
+				return false;
+			}
+			filter_chain_vk_opt_t options = {};
+			options.version = LIBRASHADER_CURRENT_VERSION;
+			// One output per Post job can be in flight.
+			options.frames_in_flight = PostContext::COUNT;
+			libra_device_vk_t chain_device = {};
+			chain_device.physical_device = s.physical_device;
+			chain_device.instance = s.instance;
+			chain_device.device = device->device();
+			chain_device.entry = vkGetInstanceProcAddr;
+			libra_error_t error;
+			{
+				// The chain uploads the preset's textures on the queue it is given: device B's, held as every submit holds it.
+				const VulkanDevice::Queue::Acquisition queue =
+					device->AcquireQueue(device->queue_family_graphics_compute(), device->queue_index_zerofg_presenter());
+				chain_device.queue = queue.queue();
+				error = LibrashaderApi().vk_filter_chain_create(&preset, chain_device, &options, &context.shader_chain);
+			}
+			if (error || !context.shader_chain)
+			{
+				ERROR_LOG("ZeroFG: the Post could not build the RetroArch preset '{}'; it draws the frame without it.", preset_path);
+				if (preset)
+					LibrashaderApi().preset_free(&preset);
+				context.shader_chain = nullptr;
+				context.shader_failed = preset_path;
+				return false;
+			}
+			context.shader_preset = preset_path;
+			context.shader_frame_count = 0;
+			INFO_LOG("ZeroFG: the Post runs the RetroArch preset '{}' on every output.", preset_path);
+			return true;
+		}
+#endif
+
 		/// SGSR's push constants, laid out as RPCS3's sgsr_pass.cpp writes them (offsets from the SPIR-V).
 		struct ScaleConstants
 		{
@@ -2158,6 +2271,9 @@ namespace VKZeroFG
 					f.vkDestroyCommandPool(d, job.pool, nullptr);
 			}
 			DestroyScale(context);
+#ifdef ZEROFG_POST_LIBRASHADER
+			DestroyShaderChain(context);
+#endif
 			if (context.layer_pipeline != VK_NULL_HANDLE)
 				p.DestroyPipeline(d, context.layer_pipeline, nullptr);
 			if (context.layer_fragment != VK_NULL_HANDLE)
@@ -2707,10 +2823,15 @@ namespace VKZeroFG
 			bool cardboard;
 			std::array<std::array<float, 4>, 2> rects;
 			PostConstants constants = {};
+			std::string shader_preset;
+			u32 shader_scale;
 			{
 				std::unique_lock paint_lock(s_paint_mutex);
 				upscaler = s_upscaler;
 				sharpness = s_upscaler_sharpness;
+				if (upscaler == 4)
+					shader_preset = s_shader_preset;
+				shader_scale = s_shader_scale;
 				eyes = std::min(s_eyes, 2u);
 				cardboard = s_cardboard;
 				rects = s_eye_rects;
@@ -2820,9 +2941,40 @@ namespace VKZeroFG
 				}
 			}
 
+			// The renderer's RetroArch preset (GameFrame::upscaler 4): device B's chain from the input into an image the draw
+			// rectangle's size, on whole pixels, which the draw samples 1:1; smaller at the preset's resolution, then sampled
+			// linearly up, as the renderer blits its smaller picture onto the screen.
+			bool shader = false;
+			bool shader_full = false;
+#ifdef ZEROFG_POST_LIBRASHADER
+			if (upscaler == 4 && !cardboard && PrepareShaderChain(context, shader_preset))
+			{
+				std::array<float, 4>& r = rects[0];
+				r[0] = std::floor(r[0]);
+				r[1] = std::floor(r[1]);
+				r[2] = std::ceil(r[2]);
+				r[3] = std::ceil(r[3]);
+				const u32 rect_w = static_cast<u32>(r[2] - r[0]);
+				const u32 rect_h = static_cast<u32>(r[3] - r[1]);
+				const VkExtent2D shader_extent = {
+					std::max(1u, rect_w * shader_scale / 100), std::max(1u, rect_h * shader_scale / 100)};
+				shader_full = shader_extent.width == rect_w && shader_extent.height == rect_h;
+				shader = true;
+				if (job.shader_out.extent.width != shader_extent.width || job.shader_out.extent.height != shader_extent.height)
+				{
+					job.shader_out.Destroy(device);
+					job.shader_out_written = false;
+					shader = job.shader_out.Create(device, shader_extent, VK_FORMAT_R8G8B8A8_UNORM,
+						VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_SAMPLED_BIT);
+				}
+			}
+#endif
+
 			VkDescriptorImageInfo image_info = {};
-			image_info.sampler = scale ? context.nearest : (request.config.linear_filter ? context.linear : context.nearest);
-			image_info.imageView = scale ? job.scaled.view : job.input.view;
+			image_info.sampler = shader ? (shader_full ? context.nearest : context.linear) :
+						 scale  ? context.nearest :
+								  (request.config.linear_filter ? context.linear : context.nearest);
+			image_info.imageView = shader ? job.shader_out.view : scale ? job.scaled.view : job.input.view;
 			image_info.imageLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
 			VkWriteDescriptorSet write = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET};
 			write.dstSet = job.set;
@@ -2983,6 +3135,65 @@ namespace VKZeroFG
 					nullptr, 0, nullptr, 1, &to_sample);
 			}
 
+#ifdef ZEROFG_POST_LIBRASHADER
+			if (shader)
+			{
+				// librashader samples the input (shader-read-only, as the copy left it) and draws into its output in
+				// COLOR_ATTACHMENT_OPTIMAL, after the last draw that sampled that image.
+				VkImageMemoryBarrier to_draw = {VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER};
+				to_draw.srcAccessMask = 0;
+				to_draw.dstAccessMask = VK_ACCESS_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT;
+				to_draw.oldLayout = job.shader_out_written ? VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL : VK_IMAGE_LAYOUT_UNDEFINED;
+				to_draw.newLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
+				to_draw.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+				to_draw.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+				to_draw.image = job.shader_out.image;
+				to_draw.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+				f.vkCmdPipelineBarrier(job.buffer, VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT,
+					VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT, 0, 0, nullptr, 0, nullptr, 1, &to_draw);
+				libra_image_vk_t input = {};
+				input.handle = job.input.image;
+				input.format = FRAME_FORMAT;
+				input.width = content.width;
+				input.height = content.height;
+				libra_image_vk_t output = {};
+				output.handle = job.shader_out.image;
+				output.format = VK_FORMAT_R8G8B8A8_UNORM;
+				output.width = job.shader_out.extent.width;
+				output.height = job.shader_out.extent.height;
+				libra_viewport_t viewport = {};
+				viewport.width = output.width;
+				viewport.height = output.height;
+				VkImageMemoryBarrier to_sample = to_draw;
+				to_sample.srcAccessMask = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT;
+				to_sample.dstAccessMask = VK_ACCESS_SHADER_READ_BIT;
+				to_sample.oldLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
+				to_sample.newLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+				if (LibrashaderApi().vk_filter_chain_frame(&context.shader_chain, job.buffer, context.shader_frame_count++,
+						input, output, &viewport, nullptr, nullptr))
+				{
+					// As the renderer: the preset goes off (the next Post drops the chain, after this job) and the frame is
+					// shown without it, here the draw sampling the input filtered. The frame's set is bound only below.
+					ERROR_LOG("ZeroFG: the RetroArch preset '{}' failed in the Post; it draws the frame without it.",
+						context.shader_preset);
+					context.shader_failed = context.shader_preset;
+					VkDescriptorImageInfo plain = {};
+					plain.sampler = context.linear;
+					plain.imageView = job.input.view;
+					plain.imageLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+					VkWriteDescriptorSet plain_write = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET};
+					plain_write.dstSet = job.set;
+					plain_write.descriptorCount = 1;
+					plain_write.descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
+					plain_write.pImageInfo = &plain;
+					p.UpdateDescriptorSets(d, 1, &plain_write, 0, nullptr);
+				}
+				// Left shader-read-only either way, the layout the next job's barrier starts from.
+				f.vkCmdPipelineBarrier(job.buffer, VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT,
+					VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT, 0, 0, nullptr, 0, nullptr, 1, &to_sample);
+			}
+#endif
+
 			// The overlay of the latest GS present, the same over Real and Synthetic outputs.
 			std::shared_ptr<const OverlaySnapshot> overlay;
 			if (context.overlay_pipeline != VK_NULL_HANDLE)
@@ -3104,6 +3315,8 @@ namespace VKZeroFG
 			job.input_written = true;
 			if (scale)
 				job.scaled_written = true;
+			if (shader)
+				job.shader_out_written = true;
 			job.completion.MarkSubmitted(timeline);
 			context.owner_stats.CountSubmit(true, result.submit_host_ns);
 			result.signal_value = signal_value;
@@ -4002,6 +4215,12 @@ namespace VKZeroFG
 			s_paint_config.linear_filter = frame.linear;
 			s_upscaler = frame.upscaler;
 			s_upscaler_sharpness = frame.upscaler_sharpness;
+			if (frame.upscaler == 4)
+			{
+				if (s_shader_preset != frame.shader_preset)
+					s_shader_preset = frame.shader_preset;
+				s_shader_scale = std::clamp(frame.shader_scale, 1u, 100u);
+			}
 			s_gamma = frame.output_path.gamma;
 			s_limit_range = !frame.output_path.full_rgb;
 			s_eyes = eyes;

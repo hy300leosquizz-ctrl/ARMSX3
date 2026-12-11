@@ -182,10 +182,13 @@ namespace VKZeroFG
 		u32 overlay_width = 0;
 		u32 overlay_height = 0;
 		/// How the renderer upscales [image] into the draw rectangle (each eye's in Cardboard), which the Post
-		/// repeats on every output: 0 its sampler ([linear]), 1 SGSR, 2 SGSR edge, 3 FSR (the same shaders), with SGSR's
+		/// repeats on every output: 0 its sampler ([linear]), 1 SGSR, 2 SGSR edge, 3 FSR (the same shaders), 4 the
+		/// RetroArch preset at [shader_preset] (librashader, run at [shader_scale] percent of the rectangle), with SGSR's
 		/// sharpness (Qualcomm's edge_sharpness, 1.0 their default; FSR reads its own CAS setting).
 		u32 upscaler = 0;
 		float upscaler_sharpness = 1.0f;
+		std::string shader_preset;
+		u32 shader_scale = 100;
 		/// The game's own picture size on an output path that hands ZeroFG the game's image, also on the
 		/// presents that have none (a boot or compile screen comes as the finished screen): the size a
 		/// connection generates at is never past it, whichever frame comes first. 0 elsewhere.

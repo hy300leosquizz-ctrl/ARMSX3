@@ -44,6 +44,17 @@ namespace vk
 		public:
 			rcas_pass();
 		};
+
+		// The two passes for a caller with pipelines of its own (ZeroFG's Post runs them on its own device):
+		// the same sources and the same push constants these passes use. Each workgroup covers 16x16 pixels.
+		std::string easu_source();
+		std::string rcas_source();
+		constexpr u32 easu_push_constants_size = 80; // 5*VEC4
+		constexpr u32 rcas_push_constants_size = 32; // 2*VEC4
+		// The [input_w]x[input_h] corner of an [image_w]x[image_h] image upscaled to [output_w]x[output_h].
+		void easu_constants(u32 (&out)[20], u32 input_w, u32 input_h, u32 image_w, u32 image_h, u32 output_w, u32 output_h);
+		// From the CAS sharpening setting, as rcas_pass.
+		void rcas_constants(u32 (&out)[8]);
 	}
 
 	class fsr_upscale_pass : public upscaler

@@ -26,7 +26,7 @@
 /// ZeroFG takes is the game's own image, at the game's size (never the upscaled screen), and RPCS3's
 /// overlays go apart on a layer the Post lays over every output, so they are never interpolated.
 /// The Post upscales as the renderer does: its sampler for bilinear and nearest, the renderer's own
-/// SGSR shaders for SGSR. The other output paths (calibration, FSR, RetroArch shaders, stereo) hand
+/// SGSR and FSR shaders for SGSR and FSR. The other output paths (calibration without FSR, RetroArch shaders, stereo) hand
 /// it the finished screen with the overlays on it. A failure gives the window back to the renderer. Switched off
 /// or to another engine in game, ZeroFG gives it back and takes it again.
 ///
@@ -177,8 +177,8 @@ namespace VKZeroFG
 		u32 overlay_width = 0;
 		u32 overlay_height = 0;
 		/// How the renderer upscales [image] into the draw rectangle, which the Post repeats on every
-		/// output: 0 its sampler ([linear]), 1 SGSR, 2 SGSR edge (the same shaders), with SGSR's
-		/// sharpness (Qualcomm's edge_sharpness, 1.0 their default).
+		/// output: 0 its sampler ([linear]), 1 SGSR, 2 SGSR edge, 3 FSR (the same shaders), with SGSR's
+		/// sharpness (Qualcomm's edge_sharpness, 1.0 their default; FSR reads its own CAS setting).
 		u32 upscaler = 0;
 		float upscaler_sharpness = 1.0f;
 		/// The game's own picture size on an output path that hands ZeroFG the game's image, also on the

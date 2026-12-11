@@ -2592,13 +2592,16 @@ bool VKGSRender::present_frame(const rsx::display_flip_info_t& info)
 	// output paths keep handing it the finished screen. Pre-rotation does not matter here: the game's
 	// image and the layer are upright, and ZeroFG's presenter turns its own output.
 	const output_scaling_mode zerofg_scaling = g_cfg.video.output_scaling.get();
-	// SGSR too: the Post runs the same shaders, compiled from the same sources, on every output, Real and generated.
+	// SGSR and FSR too: the Post runs the same shaders, compiled from the same sources, on every output, Real and
+	// generated. Through the finished screen instead, FSR made ZeroFG generate at the window's size.
 	u32 zerofg_upscaler = 0;
 #ifdef __ANDROID__
 	if (zerofg_scaling == output_scaling_mode::sgsr)
 		zerofg_upscaler = 1;
 	else if (zerofg_scaling == output_scaling_mode::sgsr_edge)
 		zerofg_upscaler = 2;
+	else if (zerofg_scaling == output_scaling_mode::fsr)
+		zerofg_upscaler = 3;
 #endif
 	VKZeroFG::GameFrame::OutputPath zerofg_output_path;
 	zerofg_output_path.gamma = avconfig.gamma;
@@ -2610,11 +2613,11 @@ bool VKGSRender::present_frame(const rsx::display_flip_info_t& info)
 	zerofg_output_path.scaler_supported = zerofg_scaling == output_scaling_mode::bilinear ||
 		zerofg_scaling == output_scaling_mode::nearest || zerofg_upscaler != 0;
 	// The game's gamma and the limited RGB range stay on the game's image in mono: the Post repeats the renderer's
-	// video-out calibration (VideoOutCalibrationPass.glsl) on every output. That pass samples linearly and skips SGSR
-	// (FSR alone runs before it, and FSR is not a scaler the Post has), so a calibrated frame goes to the Post as
-	// linear and without the upscaler, the way the renderer would have drawn it.
+	// video-out calibration (VideoOutCalibrationPass.glsl) on every output. That pass samples linearly and skips SGSR,
+	// so a calibrated frame goes to the Post as linear and without SGSR, the way the renderer would have drawn it.
+	// FSR alone runs before the calibration in the renderer, so it stays: the Post's FSR, then its calibration.
 	const bool zerofg_calibrated = !zerofg_output_path.full_rgb || !rsx::fcmp(zerofg_output_path.gamma, 1.f);
-	if (zerofg_calibrated)
+	if (zerofg_calibrated && zerofg_upscaler != 3)
 		zerofg_upscaler = 0;
 	const bool zerofg_game_path = !zerofg_output_path.cardboard && !zerofg_output_path.stereo &&
 		zerofg_output_path.scaler_supported;

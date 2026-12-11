@@ -126,6 +126,16 @@ using ImDrawIdx = u16;
 #include "Emu/RSX/Program/GLSLTypes.h"
 #include "Emu/RSX/Program/SPIRVCommon.h"
 
+// The renderer's FSR1 (upscalers/fsr1/fsr_pass.cpp, declared in upscalers/fsr_pass.h, which this file cannot
+// include: it brings the renderer's Vulkan headers). The same sources and push constants its passes use.
+namespace vk::FidelityFX
+{
+	std::string easu_source();
+	std::string rcas_source();
+	void easu_constants(u32 (&out)[20], u32 input_w, u32 input_h, u32 image_w, u32 image_h, u32 output_w, u32 output_h);
+	void rcas_constants(u32 (&out)[8]);
+}
+
 // Device A's queue is the renderer's, which the offloader and guest threads flushing the texture
 // cache submit to as well, under this lock (VKHelpers.h, not included here: this file builds against
 // the kit's Vulkan headers). Every submit to that queue and every vkDeviceWaitIdle on device A takes
@@ -408,11 +418,15 @@ namespace VKZeroFG
 				uint64_t signal_value = 0;
 				// Samples the overlay layer (RPCS3's overlays, P above W) for the second draw.
 				VkDescriptorSet layer_set = VK_NULL_HANDLE;
-				// The renderer's upscaler (SGSR): the input upscaled to the draw rectangle's size, which
+				// The renderer's upscaler (SGSR or FSR): the input upscaled to the draw rectangle's size, which
 				// the draw then samples 1:1, and the set the compute pass reads the input and writes it with.
 				OwnedImage scaled;
 				bool scaled_written = false;
 				VkDescriptorSet scale_set = VK_NULL_HANDLE;
+				// FSR's second pass: EASU writes [fsr_easu] (through scale_set), RCAS reads it and writes
+				// [scaled] (through fsr_rcas_set).
+				OwnedImage fsr_easu;
+				VkDescriptorSet fsr_rcas_set = VK_NULL_HANDLE;
 				// The overlay's vertices, indices and texture uploads for this job, mapped. Rewritten
 				// only when the job is recorded again, after its last submission completed.
 				VkBuffer overlay_buffer = VK_NULL_HANDLE;
@@ -451,12 +465,13 @@ namespace VKZeroFG
 			VkShaderModule layer_fragment = VK_NULL_HANDLE;
 			VkPipeline layer_pipeline = VK_NULL_HANDLE;
 			// The renderer's upscalers, compiled from its own sources (PrepareScale): index 0 SGSR, 1 SGSR
-			// edge. Optional: a null pipeline scales with the sampler instead.
+			// edge, 2 and 3 FSR's EASU and RCAS. Optional: a null pipeline scales with the sampler instead.
+			static constexpr size_t kScaleSgsr = 0, kScaleSgsrEdge = 1, kScaleEasu = 2, kScaleRcas = 3;
 			VkDescriptorSetLayout scale_set_layout = VK_NULL_HANDLE;
 			VkPipelineLayout scale_layout = VK_NULL_HANDLE;
 			VkDescriptorPool scale_pool = VK_NULL_HANDLE;
-			std::array<VkShaderModule, 2> scale_modules = {};
-			std::array<VkPipeline, 2> scale_pipelines = {};
+			std::array<VkShaderModule, 4> scale_modules = {};
+			std::array<VkPipeline, 4> scale_pipelines = {};
 			// The overlay: ImGui's pipeline over the frame, and its textures. Without them (they
 			// failed to build) the Post draws the frame alone.
 			VkShaderModule overlay_vertex = VK_NULL_HANDLE;
@@ -1906,6 +1921,19 @@ namespace VKZeroFG
 			job.overlay_size = 0;
 		}
 
+		/// One of the renderer's upscalers on device B (PostContext::kScale*), before any job used it or after device B drained.
+		void DestroyScalePipeline(PostContext& context, size_t i)
+		{
+			const VkDevice d = s_state.kit_device_b->device();
+			const PostFunctions& p = s_state.pfn;
+			if (context.scale_pipelines[i] != VK_NULL_HANDLE)
+				p.DestroyPipeline(d, context.scale_pipelines[i], nullptr);
+			if (context.scale_modules[i] != VK_NULL_HANDLE)
+				p.DestroyShaderModule(d, context.scale_modules[i], nullptr);
+			context.scale_pipelines[i] = VK_NULL_HANDLE;
+			context.scale_modules[i] = VK_NULL_HANDLE;
+		}
+
 		/// The renderer's upscalers on device B, and the jobs' images and sets for them. After device B drained (DestroyPost),
 		/// or before any job used them (a failed PrepareScale).
 		void DestroyScale(PostContext& context)
@@ -1917,21 +1945,13 @@ namespace VKZeroFG
 			for (PostContext::Job& job : context.jobs)
 			{
 				job.scaled.Destroy(device);
+				job.fsr_easu.Destroy(device);
 				job.scaled_written = false;
 				job.scale_set = VK_NULL_HANDLE; // freed with the pool
+				job.fsr_rcas_set = VK_NULL_HANDLE;
 			}
-			for (VkPipeline& pipeline : context.scale_pipelines)
-			{
-				if (pipeline != VK_NULL_HANDLE)
-					p.DestroyPipeline(d, pipeline, nullptr);
-				pipeline = VK_NULL_HANDLE;
-			}
-			for (VkShaderModule& module : context.scale_modules)
-			{
-				if (module != VK_NULL_HANDLE)
-					p.DestroyShaderModule(d, module, nullptr);
-				module = VK_NULL_HANDLE;
-			}
+			for (size_t i = 0; i < context.scale_pipelines.size(); ++i)
+				DestroyScalePipeline(context, i);
 			if (context.scale_pool != VK_NULL_HANDLE)
 				p.DestroyDescriptorPool(d, context.scale_pool, nullptr);
 			if (context.scale_layout != VK_NULL_HANDLE)
@@ -1955,8 +1975,12 @@ namespace VKZeroFG
 		};
 		static_assert(sizeof(ScaleConstants) == 44);
 
-		/// The renderer's upscalers, built from the same shaders it runs (SGSR, SGSR edge), one set per job. Optional: on any
-		/// failure nothing of it stays and the Post scales with its sampler.
+		/// FSR's push constants: EASU's five vectors (RCAS's two fit in them), as fsr_pass.cpp writes them.
+		static constexpr u32 kFsrPushConstantsSize = 80;
+
+		/// The renderer's upscalers, built from the same shaders it runs (SGSR, SGSR edge, FSR's EASU and RCAS), with
+		/// their sets per job. Optional: SGSR and FSR stand or fall apart, and without one the Post scales with its
+		/// sampler for it.
 		void PrepareScale(PostContext& context)
 		{
 			State& s = s_state;
@@ -1970,11 +1994,14 @@ namespace VKZeroFG
 			VkDescriptorSetLayoutCreateInfo set_layout_info = {VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO};
 			set_layout_info.bindingCount = 2;
 			set_layout_info.pBindings = bindings;
-			const VkPushConstantRange push = {VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(ScaleConstants)};
-			const VkDescriptorPoolSize pool_sizes[2] = {
-				{VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, PostContext::COUNT}, {VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, PostContext::COUNT}};
+			// One layout for all four: the range covers the largest block, each shader reads its own part.
+			const VkPushConstantRange push = {
+				VK_SHADER_STAGE_COMPUTE_BIT, 0, std::max<u32>(sizeof(ScaleConstants), kFsrPushConstantsSize)};
+			// Two sets per job: the first pass (SGSR, or FSR's EASU) and FSR's RCAS.
+			const VkDescriptorPoolSize pool_sizes[2] = {{VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 2 * PostContext::COUNT},
+				{VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 2 * PostContext::COUNT}};
 			VkDescriptorPoolCreateInfo pool_info = {VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO};
-			pool_info.maxSets = PostContext::COUNT;
+			pool_info.maxSets = 2 * PostContext::COUNT;
 			pool_info.poolSizeCount = 2;
 			pool_info.pPoolSizes = pool_sizes;
 			bool ok = p.CreateDescriptorSetLayout(d, &set_layout_info, nullptr, &context.scale_set_layout) == VK_SUCCESS &&
@@ -1988,35 +2015,55 @@ namespace VKZeroFG
 				layout_info.pPushConstantRanges = &push;
 				ok = p.CreatePipelineLayout(d, &layout_info, nullptr, &context.scale_layout) == VK_SUCCESS;
 			}
-			// The very sources the renderer's SGSR passes compile (upscalers/sgsr/sgsr_pass.cpp), by the renderer's own
-			// compiler: a change to them reaches device B with no step of ours. Only their interface (the bindings, and
-			// the push constants ScaleConstants mirrors) is ours to follow.
-			std::array<std::string, 2> sources = {
-#include "Emu/RSX/Program/Upscalers/SGSR/sgsr_shader.glsl"
-				,
-#include "Emu/RSX/Program/Upscalers/SGSR/sgsr_shader_edge.glsl"
-			};
-			for (size_t i = 0; ok && i < sources.size(); ++i)
+			if (!ok)
 			{
+				WARNING_LOG("ZeroFG: the renderer's upscalers could not be built on device B; the Post scales with its sampler");
+				DestroyScale(context);
+				return;
+			}
+			const auto build = [&](size_t i, std::string source) {
 				std::vector<u32> spirv;
-				ok = spirv::compile_glsl_to_spv(spirv, sources[i], ::glsl::program_domain::glsl_compute_program,
-					::glsl::glsl_rules::glsl_rules_vulkan);
-				if (!ok)
-					break;
+				if (!spirv::compile_glsl_to_spv(
+						spirv, source, ::glsl::program_domain::glsl_compute_program, ::glsl::glsl_rules::glsl_rules_vulkan))
+					return false;
 				VkShaderModuleCreateInfo module_info = {VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO};
 				module_info.codeSize = spirv.size() * sizeof(u32);
 				module_info.pCode = spirv.data();
-				ok = p.CreateShaderModule(d, &module_info, nullptr, &context.scale_modules[i]) == VK_SUCCESS;
-				if (!ok)
-					break;
+				if (p.CreateShaderModule(d, &module_info, nullptr, &context.scale_modules[i]) != VK_SUCCESS)
+					return false;
 				VkComputePipelineCreateInfo pipeline_info = {VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO};
 				pipeline_info.stage.sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
 				pipeline_info.stage.stage = VK_SHADER_STAGE_COMPUTE_BIT;
 				pipeline_info.stage.module = context.scale_modules[i];
 				pipeline_info.stage.pName = "main";
 				pipeline_info.layout = context.scale_layout;
-				ok = p.CreateComputePipelines(d, VK_NULL_HANDLE, 1, &pipeline_info, nullptr, &context.scale_pipelines[i]) == VK_SUCCESS;
+				return p.CreateComputePipelines(d, VK_NULL_HANDLE, 1, &pipeline_info, nullptr, &context.scale_pipelines[i]) ==
+					   VK_SUCCESS;
+			};
+			// The very sources the renderer's passes compile (upscalers/sgsr/sgsr_pass.cpp, upscalers/fsr1/fsr_pass.cpp),
+			// by the renderer's own compiler: a change to them reaches device B with no step of ours. Only their interface
+			// (the bindings, and the push constants ScaleConstants mirrors and fsr_pass.cpp writes) is ours to follow.
+			const bool sgsr = build(PostContext::kScaleSgsr,
+#include "Emu/RSX/Program/Upscalers/SGSR/sgsr_shader.glsl"
+								  ) &&
+							  build(PostContext::kScaleSgsrEdge,
+#include "Emu/RSX/Program/Upscalers/SGSR/sgsr_shader_edge.glsl"
+							  );
+			if (!sgsr)
+			{
+				WARNING_LOG("ZeroFG: the renderer's SGSR could not be built on device B; the Post scales with its sampler for it");
+				DestroyScalePipeline(context, PostContext::kScaleSgsr);
+				DestroyScalePipeline(context, PostContext::kScaleSgsrEdge);
 			}
+			const bool fsr = build(PostContext::kScaleEasu, vk::FidelityFX::easu_source()) &&
+							 build(PostContext::kScaleRcas, vk::FidelityFX::rcas_source());
+			if (!fsr)
+			{
+				WARNING_LOG("ZeroFG: the renderer's FSR could not be built on device B; the Post scales with its sampler for it");
+				DestroyScalePipeline(context, PostContext::kScaleEasu);
+				DestroyScalePipeline(context, PostContext::kScaleRcas);
+			}
+			ok = sgsr || fsr;
 			for (PostContext::Job& job : context.jobs)
 			{
 				if (!ok)
@@ -2025,13 +2072,11 @@ namespace VKZeroFG
 				set_info.descriptorPool = context.scale_pool;
 				set_info.descriptorSetCount = 1;
 				set_info.pSetLayouts = &context.scale_set_layout;
-				ok = p.AllocateDescriptorSets(d, &set_info, &job.scale_set) == VK_SUCCESS;
+				ok = p.AllocateDescriptorSets(d, &set_info, &job.scale_set) == VK_SUCCESS &&
+					 (!fsr || p.AllocateDescriptorSets(d, &set_info, &job.fsr_rcas_set) == VK_SUCCESS);
 			}
 			if (!ok)
-			{
-				WARNING_LOG("ZeroFG: the renderer's SGSR could not be built on device B; the Post scales with its sampler");
 				DestroyScale(context);
-			}
 		}
 
 		void DestroyPost()
@@ -2312,10 +2357,11 @@ namespace VKZeroFG
 			}
 			PrepareOverlay(context);
 			PrepareScale(context);
-			INFO_LOG("ZeroFG: Post built for format {}{}{}", static_cast<int>(final_format),
+			INFO_LOG("ZeroFG: Post built for format {}{}{}{}", static_cast<int>(final_format),
 				context.layer_pipeline != VK_NULL_HANDLE ? ", with RPCS3's overlay layer" :
 														   ", the frame alone (no overlay layer: RPCS3's overlays only come in finished screens)",
-				context.scale_pipelines[0] != VK_NULL_HANDLE ? " and the renderer's SGSR" : "");
+				context.scale_pipelines[PostContext::kScaleSgsr] != VK_NULL_HANDLE ? " and the renderer's SGSR" : "",
+				context.scale_pipelines[PostContext::kScaleRcas] != VK_NULL_HANDLE ? " and FSR" : "");
 			return true;
 		}
 
@@ -2628,8 +2674,8 @@ namespace VKZeroFG
 				y1 = out_h;
 			}
 
-			// The renderer's upscaler (SGSR), when it has one and the frame is upscaled: the same shader into an image the
-			// draw rectangle's size, on whole pixels, which the draw then samples 1:1.
+			// The renderer's upscaler (SGSR or FSR), when it has one and the frame is upscaled: the same shaders into an
+			// image the draw rectangle's size, on whole pixels, which the draw then samples 1:1.
 			u32 upscaler;
 			float sharpness;
 			{
@@ -2637,7 +2683,13 @@ namespace VKZeroFG
 				upscaler = s_upscaler;
 				sharpness = s_upscaler_sharpness;
 			}
-			bool scale = (upscaler == 1 || upscaler == 2) && context.scale_pipelines[upscaler - 1] != VK_NULL_HANDLE;
+			// GameFrame::upscaler: 1 SGSR, 2 SGSR edge, 3 FSR (EASU, then RCAS).
+			const bool fsr = upscaler == 3;
+			bool scale = (upscaler == 1 || upscaler == 2) ? context.scale_pipelines[upscaler - 1] != VK_NULL_HANDLE :
+						 fsr ? context.scale_pipelines[PostContext::kScaleEasu] != VK_NULL_HANDLE &&
+								   context.scale_pipelines[PostContext::kScaleRcas] != VK_NULL_HANDLE &&
+								   job.fsr_rcas_set != VK_NULL_HANDLE :
+							   false;
 			VkExtent2D scaled_extent = {};
 			if (scale)
 			{
@@ -2656,24 +2708,46 @@ namespace VKZeroFG
 				scale = job.scaled.Create(device, scaled_extent, VK_FORMAT_R8G8B8A8_UNORM,
 					VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_SAMPLED_BIT);
 			}
+			// FSR's EASU output, RCAS's input: the same size (RGBA8, as the ubershader's image declares).
+			if (scale && fsr &&
+				(job.fsr_easu.extent.width != scaled_extent.width || job.fsr_easu.extent.height != scaled_extent.height))
+			{
+				job.fsr_easu.Destroy(device);
+				scale = job.fsr_easu.Create(device, scaled_extent, VK_FORMAT_R8G8B8A8_UNORM,
+					VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_SAMPLED_BIT);
+			}
 			if (scale)
 			{
-				VkDescriptorImageInfo scale_images[2] = {};
-				scale_images[0].sampler = context.linear;
-				scale_images[0].imageView = job.input.view;
-				scale_images[0].imageLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
-				scale_images[1].imageView = job.scaled.view;
-				scale_images[1].imageLayout = VK_IMAGE_LAYOUT_GENERAL;
-				VkWriteDescriptorSet scale_writes[2] = {{VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET}, {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET}};
-				for (u32 i = 0; i < 2; ++i)
+				// One set per pass: [from] sampled, [to] stored.
+				const auto write_scale_set = [&](VkDescriptorSet set, VkImageView from, VkImageView to) {
+					VkDescriptorImageInfo scale_images[2] = {};
+					scale_images[0].sampler = context.linear;
+					scale_images[0].imageView = from;
+					scale_images[0].imageLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+					scale_images[1].imageView = to;
+					scale_images[1].imageLayout = VK_IMAGE_LAYOUT_GENERAL;
+					VkWriteDescriptorSet scale_writes[2] = {
+						{VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET}, {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET}};
+					for (u32 i = 0; i < 2; ++i)
+					{
+						scale_writes[i].dstSet = set;
+						scale_writes[i].dstBinding = i;
+						scale_writes[i].descriptorCount = 1;
+						scale_writes[i].descriptorType =
+							i ? VK_DESCRIPTOR_TYPE_STORAGE_IMAGE : VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
+						scale_writes[i].pImageInfo = &scale_images[i];
+					}
+					p.UpdateDescriptorSets(d, 2, scale_writes, 0, nullptr);
+				};
+				if (fsr)
 				{
-					scale_writes[i].dstSet = job.scale_set;
-					scale_writes[i].dstBinding = i;
-					scale_writes[i].descriptorCount = 1;
-					scale_writes[i].descriptorType = i ? VK_DESCRIPTOR_TYPE_STORAGE_IMAGE : VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
-					scale_writes[i].pImageInfo = &scale_images[i];
+					write_scale_set(job.scale_set, job.input.view, job.fsr_easu.view);
+					write_scale_set(job.fsr_rcas_set, job.fsr_easu.view, job.scaled.view);
 				}
-				p.UpdateDescriptorSets(d, 2, scale_writes, 0, nullptr);
+				else
+				{
+					write_scale_set(job.scale_set, job.input.view, job.scaled.view);
+				}
 			}
 
 			VkDescriptorImageInfo image_info = {};
@@ -2763,8 +2837,8 @@ namespace VKZeroFG
 
 			if (scale)
 			{
-				// The renderer's SGSR, the input into the draw rectangle's size: after the last draw that sampled the image,
-				// then ready for this one's.
+				// The renderer's SGSR or FSR, the input into the draw rectangle's size: after the last draw that sampled the
+				// image, then ready for this one's.
 				VkImageMemoryBarrier to_store = {VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER};
 				to_store.srcAccessMask = 0;
 				to_store.dstAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
@@ -2776,21 +2850,60 @@ namespace VKZeroFG
 				to_store.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
 				f.vkCmdPipelineBarrier(job.buffer, VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 0,
 					nullptr, 0, nullptr, 1, &to_store);
-				p.CmdBindPipeline(job.buffer, VK_PIPELINE_BIND_POINT_COMPUTE, context.scale_pipelines[upscaler - 1]);
-				p.CmdBindDescriptorSets(
-					job.buffer, VK_PIPELINE_BIND_POINT_COMPUTE, context.scale_layout, 0, 1, &job.scale_set, 0, nullptr);
-				// The input is the frame's own pixels exactly, so no crop: offset 0, scale 1.
-				ScaleConstants constants = {};
-				constants.dst_size[0] = scaled_extent.width;
-				constants.dst_size[1] = scaled_extent.height;
-				constants.uv_scale[0] = constants.uv_scale[1] = 1.0f;
-				constants.src_size[0] = static_cast<float>(content.width);
-				constants.src_size[1] = static_cast<float>(content.height);
-				constants.inv_src_size[0] = 1.0f / constants.src_size[0];
-				constants.inv_src_size[1] = 1.0f / constants.src_size[1];
-				constants.sharpness = sharpness;
-				p.CmdPushConstants(job.buffer, context.scale_layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(constants), &constants);
-				p.CmdDispatch(job.buffer, (scaled_extent.width + 7) / 8, (scaled_extent.height + 7) / 8, 1);
+				if (fsr)
+				{
+					// As fsr_upscale_pass: EASU from the input into [fsr_easu], RCAS from it into [scaled]. [fsr_easu] is
+					// written whole each time (16x16 pixels per workgroup), so its old contents go: after the last RCAS
+					// that read it.
+					VkImageMemoryBarrier easu_store = to_store;
+					easu_store.oldLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+					easu_store.image = job.fsr_easu.image;
+					f.vkCmdPipelineBarrier(job.buffer, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0,
+						0, nullptr, 0, nullptr, 1, &easu_store);
+					const u32 groups_x = (scaled_extent.width + 15) / 16;
+					const u32 groups_y = (scaled_extent.height + 15) / 16;
+					u32 easu[20];
+					vk::FidelityFX::easu_constants(easu, content.width, content.height, job.input.extent.width,
+						job.input.extent.height, scaled_extent.width, scaled_extent.height);
+					p.CmdBindPipeline(job.buffer, VK_PIPELINE_BIND_POINT_COMPUTE, context.scale_pipelines[PostContext::kScaleEasu]);
+					p.CmdBindDescriptorSets(
+						job.buffer, VK_PIPELINE_BIND_POINT_COMPUTE, context.scale_layout, 0, 1, &job.scale_set, 0, nullptr);
+					p.CmdPushConstants(job.buffer, context.scale_layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(easu), easu);
+					p.CmdDispatch(job.buffer, groups_x, groups_y, 1);
+					VkImageMemoryBarrier easu_read = easu_store;
+					easu_read.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
+					easu_read.dstAccessMask = VK_ACCESS_SHADER_READ_BIT;
+					easu_read.oldLayout = VK_IMAGE_LAYOUT_GENERAL;
+					easu_read.newLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+					f.vkCmdPipelineBarrier(job.buffer, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0,
+						0, nullptr, 0, nullptr, 1, &easu_read);
+					u32 rcas[8];
+					vk::FidelityFX::rcas_constants(rcas);
+					p.CmdBindPipeline(job.buffer, VK_PIPELINE_BIND_POINT_COMPUTE, context.scale_pipelines[PostContext::kScaleRcas]);
+					p.CmdBindDescriptorSets(
+						job.buffer, VK_PIPELINE_BIND_POINT_COMPUTE, context.scale_layout, 0, 1, &job.fsr_rcas_set, 0, nullptr);
+					p.CmdPushConstants(job.buffer, context.scale_layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(rcas), rcas);
+					p.CmdDispatch(job.buffer, groups_x, groups_y, 1);
+				}
+				else
+				{
+					p.CmdBindPipeline(job.buffer, VK_PIPELINE_BIND_POINT_COMPUTE, context.scale_pipelines[upscaler - 1]);
+					p.CmdBindDescriptorSets(
+						job.buffer, VK_PIPELINE_BIND_POINT_COMPUTE, context.scale_layout, 0, 1, &job.scale_set, 0, nullptr);
+					// The input is the frame's own pixels exactly, so no crop: offset 0, scale 1.
+					ScaleConstants constants = {};
+					constants.dst_size[0] = scaled_extent.width;
+					constants.dst_size[1] = scaled_extent.height;
+					constants.uv_scale[0] = constants.uv_scale[1] = 1.0f;
+					constants.src_size[0] = static_cast<float>(content.width);
+					constants.src_size[1] = static_cast<float>(content.height);
+					constants.inv_src_size[0] = 1.0f / constants.src_size[0];
+					constants.inv_src_size[1] = 1.0f / constants.src_size[1];
+					constants.sharpness = sharpness;
+					p.CmdPushConstants(
+						job.buffer, context.scale_layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(constants), &constants);
+					p.CmdDispatch(job.buffer, (scaled_extent.width + 7) / 8, (scaled_extent.height + 7) / 8, 1);
+				}
 				VkImageMemoryBarrier to_sample = to_store;
 				to_sample.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
 				to_sample.dstAccessMask = VK_ACCESS_SHADER_READ_BIT;

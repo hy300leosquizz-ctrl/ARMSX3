@@ -33,7 +33,7 @@ namespace vk
 {
 	namespace FidelityFX
 	{
-		fsr_pass::fsr_pass(const std::string& config_definitions, u32 push_constants_size_)
+		static std::string make_source(const std::string& config_definitions)
 		{
 			// Just use AMD-provided source with minimal modification
 			const char* shader_core =
@@ -57,8 +57,53 @@ namespace vk
 				{ "%push_block%", "push_constant" }
 			};
 
-			m_src = shader_core;
-			m_src = fmt::replace_all(m_src, replacement_table);
+			std::string src = shader_core;
+			return fmt::replace_all(src, replacement_table);
+		}
+
+		static const char* const easu_definitions =
+			"#define SAMPLE_EASU 1\n"
+			"#define SAMPLE_RCAS 0\n"
+			"#define SAMPLE_BILINEAR 0\n"
+			"#define SAMPLE_SLOW_FALLBACK 1";
+
+		static const char* const rcas_definitions =
+			"#define SAMPLE_RCAS 1\n"
+			"#define SAMPLE_EASU 0\n"
+			"#define SAMPLE_BILINEAR 0\n"
+			"#define SAMPLE_SLOW_FALLBACK 1";
+
+		std::string easu_source()
+		{
+			return make_source(easu_definitions);
+		}
+
+		std::string rcas_source()
+		{
+			return make_source(rcas_definitions);
+		}
+
+		void easu_constants(u32 (&out)[20], u32 input_w, u32 input_h, u32 image_w, u32 image_h, u32 output_w, u32 output_h)
+		{
+			// NOTE: Configuration vector 4 is unused as we do not support HDR natively
+			std::fill(std::begin(out), std::end(out), 0u);
+			FsrEasuCon(&out[0], &out[4], &out[8], &out[12],
+				static_cast<f32>(input_w), static_cast<f32>(input_h),
+				static_cast<f32>(image_w), static_cast<f32>(image_h),
+				static_cast<f32>(output_w), static_cast<f32>(output_h));
+		}
+
+		void rcas_constants(u32 (&out)[8])
+		{
+			std::fill(std::begin(out), std::end(out), 0u);
+			// 0 is actually the sharpest with 2 being the chosen limit. Each progressive unit 'halves' the sharpening intensity.
+			const f32 cas_attenuation = 2.f - (g_cfg.video.rcas_sharpening_intensity / 50.f);
+			FsrRcasCon(&out[0], cas_attenuation);
+		}
+
+		fsr_pass::fsr_pass(const std::string& config_definitions, u32 push_constants_size_)
+		{
+			m_src = make_source(config_definitions);
 
 			// Fill with 0 to avoid sending incomplete/unused variables to the GPU
 			std::fill(m_constants_buf.begin(), m_constants_buf.end(), 0u);
@@ -138,13 +183,7 @@ namespace vk
 		}
 
 		easu_pass::easu_pass()
-			: fsr_pass(
-				"#define SAMPLE_EASU 1\n"
-				"#define SAMPLE_RCAS 0\n"
-				"#define SAMPLE_BILINEAR 0\n"
-				"#define SAMPLE_SLOW_FALLBACK 1",
-				80 // 5*VEC4
-			)
+			: fsr_pass(easu_definitions, easu_push_constants_size)
 		{}
 
 		void easu_pass::configure(const vk::command_buffer& cmd)
@@ -167,13 +206,7 @@ namespace vk
 		}
 
 		rcas_pass::rcas_pass()
-			: fsr_pass(
-				"#define SAMPLE_RCAS 1\n"
-				"#define SAMPLE_EASU 0\n"
-				"#define SAMPLE_BILINEAR 0\n"
-				"#define SAMPLE_SLOW_FALLBACK 1",
-				32 // 2*VEC4
-			)
+			: fsr_pass(rcas_definitions, rcas_push_constants_size)
 		{}
 
 		void rcas_pass::configure(const vk::command_buffer& cmd)

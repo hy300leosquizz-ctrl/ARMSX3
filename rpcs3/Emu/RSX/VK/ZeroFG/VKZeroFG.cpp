@@ -672,6 +672,8 @@ namespace VKZeroFG
 #endif
 			bool handoff_qualified = false;
 			bool multiplier_logged = false;
+			// The sampler filter the Post was last said to scale with (CaptureGameFrame logs every upscaler switch).
+			bool post_linear_logged = false;
 			std::string status;
 #if defined(__APPLE__) && TARGET_OS_IPHONE
 			// The GS device's queue families. Device B takes another: MoltenVK gives two devices the same
@@ -4213,6 +4215,15 @@ namespace VKZeroFG
 			const float sy = static_cast<float>(s_output_extent.height) / static_cast<float>(frame.output_height);
 			s_paint_config.draw_rect = {frame.draw[0] * sx, frame.draw[1] * sy, frame.draw[2] * sx, frame.draw[3] * sy};
 			s_paint_config.linear_filter = frame.linear;
+			// A switch in game changes no capture path, so it is said here: the Post scales the next output the new way.
+			if (frame.upscaler != s_upscaler || frame.linear != s.post_linear_logged)
+			{
+				static constexpr const char* kUpscalers[] = {"the sampler", "SGSR", "SGSR edge", "FSR", "the RetroArch preset"};
+				INFO_LOG("ZeroFG: the Post scales with {}{} (output scaling {}).",
+					kUpscalers[std::min(frame.upscaler, 4u)], frame.upscaler ? "" : (frame.linear ? ", linear" : ", nearest"),
+					frame.output_path.scaler);
+				s.post_linear_logged = frame.linear;
+			}
 			s_upscaler = frame.upscaler;
 			s_upscaler_sharpness = frame.upscaler_sharpness;
 			if (frame.upscaler == 4)

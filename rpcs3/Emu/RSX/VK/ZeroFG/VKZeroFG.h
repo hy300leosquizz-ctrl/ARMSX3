@@ -181,8 +181,8 @@ namespace VKZeroFG
 		VkImage overlay = VK_NULL_HANDLE;
 		u32 overlay_width = 0;
 		u32 overlay_height = 0;
-		/// How the renderer upscales [image] into the draw rectangle, which the Post repeats on every
-		/// output: 0 its sampler ([linear]), 1 SGSR, 2 SGSR edge, 3 FSR (the same shaders), with SGSR's
+		/// How the renderer upscales [image] into the draw rectangle (each eye's in Cardboard), which the Post
+		/// repeats on every output: 0 its sampler ([linear]), 1 SGSR, 2 SGSR edge, 3 FSR (the same shaders), with SGSR's
 		/// sharpness (Qualcomm's edge_sharpness, 1.0 their default; FSR reads its own CAS setting).
 		u32 upscaler = 0;
 		float upscaler_sharpness = 1.0f;
@@ -194,6 +194,20 @@ namespace VKZeroFG
 		/// The renderer's resolution scale (percent) on those paths: changed in game, the game's image
 		/// changes size, and the presenter reconnects to generate at the new one (CaptureChanged).
 		u32 resolution_scale = 0;
+		/// Stereo 3D and Cardboard, also drawn from the game's image: how [src] holds the two eyes. 0 one
+		/// picture; 1 the game's pair in one image (left above, right below, as VideoOutCalibrationPass reads it);
+		/// 2 the left eye in [image] and the right one in [image2] at [src2], which the capture puts side by side.
+		u32 eyes = 0;
+		VkImage image2 = VK_NULL_HANDLE; ///< in TRANSFER_SRC_OPTIMAL, as [image]
+		s32 src2[4] = {};
+		/// The calibration pass's stereo_display_mode for the draw rectangle (0 without 3D), and its anaglyph
+		/// matrices, the left one then the right one, column after column.
+		s32 stereo_mode = 0;
+		float anaglyph[18] = {};
+		/// Cardboard: two eye rectangles, in output pixels, each drawing its own eye (the picture without 3D)
+		/// in place of [draw], which then bounds them.
+		bool cardboard = false;
+		float eye_draw[2][4] = {};
 		struct OutputPath
 		{
 			float gamma = 1.0f;

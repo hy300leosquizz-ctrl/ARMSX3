@@ -696,6 +696,13 @@ namespace VKZeroFG
 		// whether the output is limited RGB, which the Post applies after sampling. Under s_paint_mutex.
 		float s_gamma = 1.0f;
 		bool s_limit_range = false;
+		// The newest frame's eyes and how the Post draws them (GameFrame::eyes, stereo_mode, anaglyph, cardboard,
+		// eye_draw), the eye rectangles in the FinalOutput's pixels. Under s_paint_mutex.
+		u32 s_eyes = 0;
+		s32 s_stereo_mode = 0;
+		std::array<float, 18> s_anaglyph = {};
+		bool s_cardboard = false;
+		std::array<std::array<float, 4>, 2> s_eye_rects = {};
 #endif
 
 		template <typename T>
@@ -1995,6 +2002,20 @@ namespace VKZeroFG
 		};
 		static_assert(sizeof(ScaleConstants) == 44);
 
+		/// post.frag's push constants: the calibration, which eye a draw shows (-1: both, as the 3D mode composes them),
+		/// where each eye is in the frame (uv * xy + zw), and the anaglyph matrices, packed nine floats each. 128 bytes,
+		/// the push constant size every device has.
+		struct PostConstants
+		{
+			float gamma;
+			u32 limit_range;
+			s32 view;
+			s32 stereo_mode;
+			float eye[2][4];
+			float anaglyph[20];
+		};
+		static_assert(sizeof(PostConstants) == 128);
+
 		/// FSR's push constants: EASU's five vectors (RCAS's two fit in them), as fsr_pass.cpp writes them.
 		static constexpr u32 kFsrPushConstantsSize = 80;
 
@@ -2257,8 +2278,8 @@ namespace VKZeroFG
 				VkPipelineLayoutCreateInfo layout_info = {VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO};
 				layout_info.setLayoutCount = 1;
 				layout_info.pSetLayouts = &context.set_layout;
-				// post.frag's calibration: gamma (float) and limit_range (uint).
-				const VkPushConstantRange calibration_range = {VK_SHADER_STAGE_FRAGMENT_BIT, 0, 8};
+				// post.frag's calibration and eyes (PostConstants).
+				const VkPushConstantRange calibration_range = {VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof(PostConstants)};
 				layout_info.pushConstantRangeCount = 1;
 				layout_info.pPushConstantRanges = &calibration_range;
 				ok = p.CreatePipelineLayout(d, &layout_info, nullptr, &context.pipeline_layout) == VK_SUCCESS &&
@@ -2678,32 +2699,55 @@ namespace VKZeroFG
 				job.framebuffer_extent = request.final_output_extent;
 			}
 
-			// Where the frame goes: the draw rectangle the GS present uses, in FinalOutput pixels.
-			const std::array<float, 4> rect = request.config.draw_rect;
-			const float out_w = static_cast<float>(request.final_output_extent.width);
-			const float out_h = static_cast<float>(request.final_output_extent.height);
-			float x0 = std::clamp(rect[0], 0.0f, out_w);
-			float y0 = std::clamp(rect[1], 0.0f, out_h);
-			float x1 = std::clamp(rect[2], 0.0f, out_w);
-			float y1 = std::clamp(rect[3], 0.0f, out_h);
-			if (x1 - x0 < 1.0f || y1 - y0 < 1.0f)
-			{
-				x0 = 0.0f;
-				y0 = 0.0f;
-				x1 = out_w;
-				y1 = out_h;
-			}
-
-			// The renderer's upscaler (SGSR or FSR), when it has one and the frame is upscaled: the same shaders into an
-			// image the draw rectangle's size, on whole pixels, which the draw then samples 1:1.
+			// What the renderer did with the newest frame, which the Post repeats: its upscaler (GameFrame::upscaler: 1 SGSR,
+			// 2 SGSR edge, 3 FSR), its calibration, and its eyes.
 			u32 upscaler;
 			float sharpness;
+			u32 eyes;
+			bool cardboard;
+			std::array<std::array<float, 4>, 2> rects;
+			PostConstants constants = {};
 			{
 				std::unique_lock paint_lock(s_paint_mutex);
 				upscaler = s_upscaler;
 				sharpness = s_upscaler_sharpness;
+				eyes = std::min(s_eyes, 2u);
+				cardboard = s_cardboard;
+				rects = s_eye_rects;
+				constants.gamma = s_gamma;
+				constants.limit_range = s_limit_range ? 1u : 0u;
+				constants.stereo_mode = s_stereo_mode;
+				std::copy(s_anaglyph.begin(), s_anaglyph.end(), constants.anaglyph);
 			}
-			// GameFrame::upscaler: 1 SGSR, 2 SGSR edge, 3 FSR (EASU, then RCAS).
+			// Where each eye is in the frame: the whole of it; the game's own pair in one image, read where
+			// VideoOutCalibrationPass's single-image matrices read it; or the two halves the capture put the game's two
+			// images in.
+			static constexpr float kEyeUv[3][2][4] = {{{1.0f, 1.0f, 0.0f, 0.0f}, {1.0f, 1.0f, 0.0f, 0.0f}},
+				{{1.0f, 0.4898f, 0.0f, 0.0f}, {1.0f, 0.4898f, 0.0f, 0.510204f}},
+				{{0.5f, 1.0f, 0.0f, 0.0f}, {0.5f, 1.0f, 0.5f, 0.0f}}};
+			// With 3D on and its mode off, the calibration pass shows its first source whole: the one image with both eyes.
+			std::memcpy(constants.eye, kEyeUv[(eyes == 1 && !cardboard && !constants.stereo_mode) ? 0 : eyes],
+				sizeof(constants.eye));
+
+			// Where the frame goes, in FinalOutput pixels: the draw rectangle the GS present uses, or in Cardboard its two
+			// eye rectangles, each showing its own eye (the picture, without 3D).
+			const u32 draws = cardboard ? 2 : 1;
+			if (!cardboard)
+				rects[0] = request.config.draw_rect;
+			const float out_w = static_cast<float>(request.final_output_extent.width);
+			const float out_h = static_cast<float>(request.final_output_extent.height);
+			for (u32 i = 0; i < draws; ++i)
+			{
+				std::array<float, 4>& r = rects[i];
+				r = {std::clamp(r[0], 0.0f, out_w), std::clamp(r[1], 0.0f, out_h), std::clamp(r[2], 0.0f, out_w),
+					std::clamp(r[3], 0.0f, out_h)};
+				if (r[2] - r[0] < 1.0f || r[3] - r[1] < 1.0f)
+					r = {0.0f, 0.0f, out_w, out_h};
+			}
+
+			// The renderer's upscaler (SGSR or FSR), when it has one and the frame is upscaled: the same shaders into an
+			// image the draw rectangle's size, on whole pixels, which the draw then samples 1:1. In Cardboard, the eye's
+			// size, for both eyes; twice its width when the frame holds the game's two images side by side.
 			const bool fsr = upscaler == 3;
 			bool scale = (upscaler == 1 || upscaler == 2) ? context.scale_pipelines[upscaler - 1] != VK_NULL_HANDLE :
 						 fsr ? context.scale_pipelines[PostContext::kScaleEasu] != VK_NULL_HANDLE &&
@@ -2713,11 +2757,17 @@ namespace VKZeroFG
 			VkExtent2D scaled_extent = {};
 			if (scale)
 			{
-				x0 = std::floor(x0);
-				y0 = std::floor(y0);
-				x1 = std::ceil(x1);
-				y1 = std::ceil(y1);
-				scaled_extent = {static_cast<u32>(x1 - x0), static_cast<u32>(y1 - y0)};
+				const u32 eye_w = static_cast<u32>(std::ceil(rects[0][2]) - std::floor(rects[0][0]));
+				const u32 eye_h = static_cast<u32>(std::ceil(rects[0][3]) - std::floor(rects[0][1]));
+				for (u32 i = 0; i < draws; ++i)
+				{
+					std::array<float, 4>& r = rects[i];
+					r[0] = std::floor(r[0]);
+					r[1] = std::floor(r[1]);
+					r[2] = r[0] + static_cast<float>(eye_w);
+					r[3] = r[1] + static_cast<float>(eye_h);
+				}
+				scaled_extent = {eyes == 2 ? eye_w * 2 : eye_w, eye_h};
 				// Upscaling only, as the renderer runs it.
 				scale = scaled_extent.width > content.width || scaled_extent.height > content.height;
 			}
@@ -2955,32 +3005,27 @@ namespace VKZeroFG
 			pass.clearValueCount = 1;
 			pass.pClearValues = &black;
 			p.CmdBeginRenderPass(job.buffer, &pass, VK_SUBPASS_CONTENTS_INLINE);
-			const VkViewport viewport = {x0, y0, x1 - x0, y1 - y0, 0.0f, 1.0f};
-			const s32 sx0 = static_cast<s32>(std::floor(x0));
-			const s32 sy0 = static_cast<s32>(std::floor(y0));
-			const VkRect2D scissor = {{sx0, sy0},
-				{static_cast<u32>(std::ceil(x1)) - static_cast<u32>(sx0),
-					static_cast<u32>(std::ceil(y1)) - static_cast<u32>(sy0)}};
-			p.CmdSetViewport(job.buffer, 0, 1, &viewport);
-			p.CmdSetScissor(job.buffer, 0, 1, &scissor);
 			p.CmdBindPipeline(job.buffer, VK_PIPELINE_BIND_POINT_GRAPHICS, context.pipeline);
 			p.CmdBindDescriptorSets(
 				job.buffer, VK_PIPELINE_BIND_POINT_GRAPHICS, context.pipeline_layout, 0, 1, &job.set, 0, nullptr);
+			for (u32 i = 0; i < draws; ++i)
 			{
-				struct
-				{
-					float gamma;
-					u32 limit_range;
-				} calibration;
-				{
-					std::unique_lock paint_lock(s_paint_mutex);
-					calibration.gamma = s_gamma;
-					calibration.limit_range = s_limit_range ? 1u : 0u;
-				}
-				p.CmdPushConstants(job.buffer, context.pipeline_layout, VK_SHADER_STAGE_FRAGMENT_BIT, 0,
-					sizeof(calibration), &calibration);
+				const auto& [x0, y0, x1, y1] = rects[i];
+				const VkViewport viewport = {x0, y0, x1 - x0, y1 - y0, 0.0f, 1.0f};
+				const s32 sx0 = static_cast<s32>(std::floor(x0));
+				const s32 sy0 = static_cast<s32>(std::floor(y0));
+				const VkRect2D scissor = {{sx0, sy0},
+					{std::min(static_cast<u32>(std::ceil(x1)), request.final_output_extent.width) - static_cast<u32>(sx0),
+						std::min(static_cast<u32>(std::ceil(y1)), request.final_output_extent.height) - static_cast<u32>(sy0)}};
+				p.CmdSetViewport(job.buffer, 0, 1, &viewport);
+				p.CmdSetScissor(job.buffer, 0, 1, &scissor);
+				// Cardboard: each eye rectangle its own eye, or the picture without 3D. Elsewhere the 3D mode composes
+				// both eyes (-1), or there is one picture.
+				constants.view = cardboard ? (eyes ? static_cast<s32>(i) : 0) : (constants.stereo_mode ? -1 : 0);
+				p.CmdPushConstants(job.buffer, context.pipeline_layout, VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof(constants),
+					&constants);
+				p.CmdDraw(job.buffer, 3, 1, 0, 0);
 			}
-			p.CmdDraw(job.buffer, 3, 1, 0, 0);
 			if (layer != VK_NULL_HANDLE)
 			{
 				const VkViewport whole = {0.0f, 0.0f, out_w, out_h, 0.0f, 1.0f};
@@ -3740,25 +3785,38 @@ namespace VKZeroFG
 		cvars::zerofg_multiplier = multiplier;
 		if (!WantsFrames() || frame.image == VK_NULL_HANDLE || !frame.output_width || !frame.output_height)
 			return;
+		const u32 eyes = frame.image2 != VK_NULL_HANDLE ? 2u : std::min(frame.eyes, 1u);
 		const s32 content_w = frame.src[2] - frame.src[0];
 		const s32 content_h = frame.src[3] - frame.src[1];
-		const float draw_w = frame.draw[2] - frame.draw[0];
-		const float draw_h = frame.draw[3] - frame.draw[1];
-		if (content_w <= 0 || content_h <= 0 || draw_w < 1.0f || draw_h < 1.0f)
+		// The size the picture is shown at, which generating past adds nothing: the draw rectangle, or in Cardboard an
+		// eye's; with the two eyes in the frame, both of them (side by side as the capture puts the game's two images,
+		// or as the game's own pair stands in its one image, the eye 0.4898 of its height).
+		const float* const shown = frame.cardboard ? frame.eye_draw[0] : frame.draw;
+		float draw_w = shown[2] - shown[0];
+		float draw_h = shown[3] - shown[1];
+		if (eyes == 2)
+			draw_w *= 2.0f;
+		else if (eyes == 1)
+			draw_h /= 0.4898f;
+		if (content_w <= 0 || content_h <= 0 || draw_w < 1.0f || draw_h < 1.0f ||
+			(eyes == 2 && (frame.src2[2] - frame.src2[0] <= 0 || frame.src2[3] - frame.src2[1] <= 0)))
 			return;
 		// The output path the frame comes from (GameFrame::game_width is set on the game-image paths, also on
 		// their boot screens): another than the connection's waits for the next connection, not captured here.
-		// The game's image also carries the resolution scale it was drawn at: a new scale in game is a new size of
-		// picture, so a new connection too.
-		const u32 capture_path = frame.game_width ? (1u | (frame.resolution_scale << 8)) : 2u;
-		const auto log_output_path = [&frame, capture_path]()
+		// The game's image also carries the resolution scale it was drawn at, and how its eyes are laid out: a new
+		// scale in game is a new size of picture, 3D or Cardboard switched a new layout, so a new connection too.
+		const u32 capture_path = frame.game_width ?
+									 (1u | (eyes << 2) | (frame.cardboard ? 16u : 0u) | (frame.resolution_scale << 8)) :
+									 2u;
+		const auto log_output_path = [&frame, capture_path, eyes]()
 		{
 			const auto& path = frame.output_path;
 			INFO_LOG("ZeroFG: capture contract={} game_image={} gamma={:.4f} full_rgb={} stereo={} cardboard={} "
-				"scaler={} scaler_supported={} game={}x{} output={}x{} resolution_scale={}",
+				"scaler={} scaler_supported={} game={}x{} output={}x{} resolution_scale={} eyes={} stereo_mode={}",
 				capture_path == 2 ? "finished_screen" : "game_image", path.has_game_image, path.gamma,
 				path.full_rgb, path.stereo, path.cardboard, path.scaler, path.scaler_supported,
-				frame.game_width, frame.game_height, frame.output_width, frame.output_height, frame.resolution_scale);
+				frame.game_width, frame.game_height, frame.output_width, frame.output_height, frame.resolution_scale, eyes,
+				frame.stereo_mode);
 		};
 		if (!s.capture_path)
 		{
@@ -3773,7 +3831,9 @@ namespace VKZeroFG
 				INFO_LOG("ZeroFG: the output path changed ({}); the presenter reconnects for it.",
 					capture_path == 2   ? std::string("to the finished screen") :
 					s.capture_path == 2 ? std::string("to the game's image") :
-										  fmt::format("resolution scale {}% to {}%", s.capture_path >> 8, frame.resolution_scale));
+					(s.capture_path >> 8) != frame.resolution_scale ?
+										  fmt::format("resolution scale {}% to {}%", s.capture_path >> 8, frame.resolution_scale) :
+										  std::string("3D or Cardboard switched"));
 			}
 			s.capture_path_changed = true;
 			return;
@@ -3807,7 +3867,8 @@ namespace VKZeroFG
 		// frame is a boot screen, which comes as the finished screen, does not generate at the window's.
 		if (!s.generation_extent.width)
 		{
-			const float picture_w = static_cast<float>(frame.game_width ? frame.game_width : static_cast<u32>(content_w));
+			const float picture_w =
+				static_cast<float>(frame.game_width ? frame.game_width : static_cast<u32>(content_w) * (eyes == 2 ? 2u : 1u));
 			const float picture_h = static_cast<float>(frame.game_height ? frame.game_height : static_cast<u32>(content_h));
 			s.generation_extent = GenerationExtent(std::min(draw_w, picture_w), std::min(draw_h, picture_h));
 		}
@@ -3855,15 +3916,23 @@ namespace VKZeroFG
 		to_write.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
 		f.vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT,
 			VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, nullptr, 0, nullptr, 1, &to_write);
-		VkImageBlit blit = {};
-		blit.srcSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
-		blit.srcOffsets[0] = {frame.src[0], frame.src[1], 0};
-		blit.srcOffsets[1] = {frame.src[2], frame.src[3], 1};
-		blit.dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
-		blit.dstOffsets[1] = {static_cast<s32>(extent.width), static_cast<s32>(extent.height), 1};
-		const bool same_size = extent.width == static_cast<u32>(content_w) && extent.height == static_cast<u32>(content_h);
-		f.vkCmdBlitImage(cmd, frame.image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, source.staging.image,
-			VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &blit, same_size ? VK_FILTER_NEAREST : VK_FILTER_LINEAR);
+		// The game's two images go side by side, the left eye in the left half (post.frag's eye layout 2).
+		const s32 eye_dst_w = static_cast<s32>(eyes == 2 ? extent.width / 2 : extent.width);
+		for (u32 eye = 0; eye < (eyes == 2 ? 2u : 1u); ++eye)
+		{
+			const s32* const src = eye ? frame.src2 : frame.src;
+			VkImageBlit blit = {};
+			blit.srcSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+			blit.srcOffsets[0] = {src[0], src[1], 0};
+			blit.srcOffsets[1] = {src[2], src[3], 1};
+			blit.dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+			blit.dstOffsets[0] = {eye_dst_w * static_cast<s32>(eye), 0, 0};
+			blit.dstOffsets[1] = {eye_dst_w * static_cast<s32>(eye + 1), static_cast<s32>(extent.height), 1};
+			const bool same_size = eye_dst_w == src[2] - src[0] && static_cast<s32>(extent.height) == src[3] - src[1];
+			f.vkCmdBlitImage(cmd, eye ? frame.image2 : frame.image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+				source.staging.image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &blit,
+				same_size ? VK_FILTER_NEAREST : VK_FILTER_LINEAR);
+		}
 		VkImageMemoryBarrier to_read = to_write;
 		to_read.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
 		to_read.dstAccessMask = VK_ACCESS_SHADER_READ_BIT;
@@ -3935,6 +4004,15 @@ namespace VKZeroFG
 			s_upscaler_sharpness = frame.upscaler_sharpness;
 			s_gamma = frame.output_path.gamma;
 			s_limit_range = !frame.output_path.full_rgb;
+			s_eyes = eyes;
+			s_stereo_mode = eyes ? frame.stereo_mode : 0;
+			std::copy(std::begin(frame.anaglyph), std::end(frame.anaglyph), s_anaglyph.begin());
+			s_cardboard = frame.cardboard;
+			for (u32 eye = 0; eye < 2; ++eye)
+			{
+				const float* const r = frame.eye_draw[eye];
+				s_eye_rects[eye] = {r[0] * sx, r[1] * sy, r[2] * sx, r[3] * sy};
+			}
 		}
 		source.aspect_x = static_cast<u32>(std::lround(draw_w));
 		source.aspect_y = static_cast<u32>(std::lround(draw_h));

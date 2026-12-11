@@ -13,6 +13,7 @@
 #include "Emu/Cell/Modules/cellVideoOut.h"
 #include "Emu/RSX/rsx_profiler.h"
 #include "Emu/RSX/vertical_stretch.h"
+#include "Utilities/stereo_config.h"
 #include "vkutils/gpu_timer.h"
 
 #include "upscalers/bilinear_pass.hpp"
@@ -2619,7 +2620,21 @@ bool VKGSRender::present_frame(const rsx::display_flip_info_t& info)
 	const bool zerofg_calibrated = !zerofg_output_path.full_rgb || !rsx::fcmp(zerofg_output_path.gamma, 1.f);
 	if (zerofg_calibrated && zerofg_upscaler != 3)
 		zerofg_upscaler = 0;
-	const bool zerofg_game_path = !zerofg_output_path.cardboard && !zerofg_output_path.stereo &&
+	// Stereo 3D and Cardboard draw the game's image through the calibration pass too (below), so the Post repeats them
+	// from it as well: the two eyes go to ZeroFG in the one frame (the game's own pair in its one image, or its two
+	// images side by side), and the Post draws them as the 3D mode composes them, or one per Cardboard eye. The
+	// renderer runs no upscaler there but FSR in Cardboard, to the eye's size, not for a pair in one image.
+	const bool zerofg_stereo_pair = avconfig.stereo_enabled && image_to_flip2;
+	const bool zerofg_stereo_one_image = avconfig.stereo_enabled && !image_to_flip2;
+	if (cardboard_on)
+		zerofg_upscaler = (zerofg_upscaler == 3 && !stereo_single_image) ? 3 : 0;
+	else if (avconfig.stereo_enabled)
+		zerofg_upscaler = 0;
+	// Cardboard: each eye's own view in a pair, else the picture twice. 3D alone: both eyes, from the pair's two
+	// images or, as the calibration pass reads a single source, from its one.
+	const u32 zerofg_eyes = cardboard_on ? (zerofg_stereo_pair ? 2u : (avconfig.stereo_enabled && stereo_single_image) ? 1u : 0u) :
+		zerofg_stereo_pair ? 2u : zerofg_stereo_one_image ? 1u : 0u;
+	const bool zerofg_game_path = zerofg_output_path.cardboard || zerofg_output_path.stereo ||
 		zerofg_output_path.scaler_supported;
 	const bool zerofg_game_frame = zerofg_output_path.has_game_image && zerofg_game_path;
 	// The game's picture size on that path, also for a present without a game image (a boot screen,
@@ -2630,7 +2645,14 @@ bool VKGSRender::present_frame(const rsx::display_flip_info_t& info)
 	const u32 zerofg_game_scale = zerofg_game_path ? static_cast<u32>(g_cfg.video.resolution_scale_percent) : 0;
 	if (zerofg_game_path)
 	{
-		if (image_to_flip)
+		// With two eyes in the frame, the calibration pass's sources whole: the one image holding the pair, or the
+		// two side by side.
+		if (image_to_flip && zerofg_eyes == 1)
+			std::tie(zerofg_game_w, zerofg_game_h) = std::make_tuple(image_to_flip->width(), image_to_flip->height());
+		else if (image_to_flip && zerofg_eyes == 2)
+			std::tie(zerofg_game_w, zerofg_game_h) = std::make_tuple(image_to_flip->width() + image_to_flip2->width(),
+				std::max(image_to_flip->height(), image_to_flip2->height()));
+		else if (image_to_flip)
 			std::tie(zerofg_game_w, zerofg_game_h) = std::make_tuple(buffer_width, buffer_height);
 		else
 			std::tie(zerofg_game_w, zerofg_game_h) = rsx::apply_resolution_scale<true>(
@@ -2742,7 +2764,7 @@ bool VKGSRender::present_frame(const rsx::display_flip_info_t& info)
 		}
 	}
 
-	if (cardboard_on)
+	if (cardboard_on && !zerofg_screen_unused)
 	{
 		// Each eye through the calibration pass: it samples its source, so the same picture can be
 		// drawn twice, and it applies gamma and the RGB range the same way the single picture gets
@@ -3078,10 +3100,21 @@ bool VKGSRender::present_frame(const rsx::display_flip_info_t& info)
 						for (u32 plane = 0; plane < 2; ++plane)
 						{
 							const u32 top = plane * layer_h;
-							const areau area = view->use_window_space ? areau{ 0, top, layer_w, top + layer_h }
-								: areau{ game_area.x1, game_area.y1 + top, game_area.x2, game_area.y2 + top };
-							ui_renderer->run(*m_current_command_buffer, area, layer_fbo, layer_pass, m_texture_upload_buffer_ring_info,
-								*view.get(), plane == 1 && zerofg_screen_unused);
+							if (view->use_window_space)
+							{
+								ui_renderer->run(*m_current_command_buffer, areau{ 0, top, layer_w, top + layer_h }, layer_fbo, layer_pass,
+									m_texture_upload_buffer_ring_info, *view.get(), plane == 1 && zerofg_screen_unused);
+								continue;
+							}
+
+							// In Cardboard over each eye, as render_overlays_cardboard draws them, stepped once.
+							for (u32 eye = 0; eye < (cardboard_on ? 2u : 1u); ++eye)
+							{
+								const areau eye_area = cardboard_on ? areau(cardboard_eye[eye]) : game_area;
+								ui_renderer->run(*m_current_command_buffer, areau{ eye_area.x1, eye_area.y1 + top, eye_area.x2, eye_area.y2 + top },
+									layer_fbo, layer_pass, m_texture_upload_buffer_ring_info, *view.get(),
+									plane == 1 && eye == 0 && zerofg_screen_unused);
+							}
 						}
 					}
 				}
@@ -3104,6 +3137,51 @@ bool VKGSRender::present_frame(const rsx::display_flip_info_t& info)
 			zerofg_frame.draw[2] = static_cast<float>(aspect_ratio.x2);
 			zerofg_frame.draw[3] = static_cast<float>(aspect_ratio.y2);
 			zerofg_frame.linear = zerofg_calibrated || zerofg_scaling != output_scaling_mode::nearest;
+
+			// Stereo 3D and Cardboard: the calibration pass's sources whole, its 3D mode and anaglyph matrices, and the
+			// Cardboard eyes, the draw rectangle then bounding them. The pass filters linearly.
+			zerofg_frame.eyes = zerofg_eyes;
+			if (zerofg_eyes)
+			{
+				zerofg_frame.src[2] = static_cast<s32>(image_to_flip->width());
+				zerofg_frame.src[3] = static_cast<s32>(image_to_flip->height());
+			}
+			if (zerofg_eyes == 2)
+			{
+				image_to_flip2->push_layout(*m_current_command_buffer, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
+				zerofg_frame.image2 = image_to_flip2->value;
+				zerofg_frame.src2[2] = static_cast<s32>(image_to_flip2->width());
+				zerofg_frame.src2[3] = static_cast<s32>(image_to_flip2->height());
+			}
+			if (avconfig.stereo_enabled && !cardboard_on)
+			{
+				static stereo_config zerofg_stereo_cfg = stereo_config(true);
+				zerofg_stereo_cfg.update_from_config(true);
+				zerofg_frame.stereo_mode = static_cast<u8>(zerofg_stereo_cfg.stereo_mode());
+				const auto& matrices = zerofg_stereo_cfg.matrices();
+				for (u32 i = 0; i < 3; ++i)
+				{
+					std::memcpy(&zerofg_frame.anaglyph[i * 3], matrices.left[i].rgb, sizeof(float) * 3);
+					std::memcpy(&zerofg_frame.anaglyph[9 + i * 3], matrices.right[i].rgb, sizeof(float) * 3);
+				}
+			}
+			if (cardboard_on)
+			{
+				zerofg_frame.cardboard = true;
+				for (u32 eye = 0; eye < 2; ++eye)
+				{
+					zerofg_frame.eye_draw[eye][0] = static_cast<float>(cardboard_eye[eye].x1);
+					zerofg_frame.eye_draw[eye][1] = static_cast<float>(cardboard_eye[eye].y1);
+					zerofg_frame.eye_draw[eye][2] = static_cast<float>(cardboard_eye[eye].x2);
+					zerofg_frame.eye_draw[eye][3] = static_cast<float>(cardboard_eye[eye].y2);
+				}
+				zerofg_frame.draw[0] = static_cast<float>(std::min(cardboard_eye[0].x1, cardboard_eye[1].x1));
+				zerofg_frame.draw[1] = static_cast<float>(std::min(cardboard_eye[0].y1, cardboard_eye[1].y1));
+				zerofg_frame.draw[2] = static_cast<float>(std::max(cardboard_eye[0].x2, cardboard_eye[1].x2));
+				zerofg_frame.draw[3] = static_cast<float>(std::max(cardboard_eye[0].y2, cardboard_eye[1].y2));
+			}
+			if (zerofg_eyes || cardboard_on)
+				zerofg_frame.linear = true;
 			zerofg_frame.upscaler = zerofg_upscaler;
 			// As sgsr_pass.cpp: Qualcomm's edge_sharpness is 0..2, one percent of the slider worth 0.01.
 			zerofg_frame.upscaler_sharpness = g_cfg.video.sgsr_sharpening_intensity * 0.01f;
@@ -3114,6 +3192,8 @@ bool VKGSRender::present_frame(const rsx::display_flip_info_t& info)
 			zerofg_frame.output_width = m_swapchain_dims.width;
 			zerofg_frame.output_height = m_swapchain_dims.height;
 			VKZeroFG::CaptureGameFrame(*m_current_command_buffer, zerofg_frame);
+			if (zerofg_eyes == 2)
+				image_to_flip2->pop_layout(*m_current_command_buffer);
 			image_to_flip->pop_layout(*m_current_command_buffer);
 			m_zerofg_captured = true;
 		}

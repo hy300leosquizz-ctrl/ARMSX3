@@ -9,13 +9,35 @@ project("armsx3-jni")
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_POSITION_INDEPENDENT_CODE on)
 
+set(ARMSX3_ADRENOTOOLS_PRIORITY OFF)
 if (CMAKE_SYSTEM_PROCESSOR MATCHES "aarch64")
+	# ZeroFG's GPU priority: libadrenotools-priority.patch adds an ioctl hook to the libadrenotools
+	# checkout that gives ZeroFG's own Vulkan device a higher GPU priority than the game's, on
+	# Adreno (KGSL draw contexts) and on Mali (kbase queue groups and atoms, for a driver such as
+	# MaliSX2). Applied to the checkout here, once: a checkout it does not apply to builds without it.
+	set(_priority_patch ${CMAKE_CURRENT_SOURCE_DIR}/libadrenotools-priority.patch)
+	set(_adrenotools_dir ${CMAKE_CURRENT_SOURCE_DIR}/libadrenotools)
+	execute_process(COMMAND git apply --reverse --check ${_priority_patch}
+		WORKING_DIRECTORY ${_adrenotools_dir} RESULT_VARIABLE _priority_applied OUTPUT_QUIET ERROR_QUIET)
+	if (NOT _priority_applied EQUAL 0)
+		execute_process(COMMAND git apply ${_priority_patch}
+			WORKING_DIRECTORY ${_adrenotools_dir} RESULT_VARIABLE _priority_applied OUTPUT_QUIET ERROR_QUIET)
+	endif()
+	if (_priority_applied EQUAL 0)
+		set(ARMSX3_ADRENOTOOLS_PRIORITY ON)
+	else()
+		message(WARNING "libadrenotools-priority.patch does not apply to this libadrenotools checkout: "
+			"ZeroFG's device runs at the game's GPU priority.")
+	endif()
 	add_subdirectory(libadrenotools)
 else()
 	add_library(adrenotools INTERFACE)
 endif()
 
 add_library(${CMAKE_PROJECT_NAME} SHARED native-lib.cpp)
+if (ARMSX3_ADRENOTOOLS_PRIORITY)
+	target_compile_definitions(${CMAKE_PROJECT_NAME} PRIVATE ARMSX3_ADRENOTOOLS_PRIORITY)
+endif()
 
 target_link_libraries(${CMAKE_PROJECT_NAME}
     android

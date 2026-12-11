@@ -1,0 +1,365 @@
+diff --git a/include/adrenotools/driver.h b/include/adrenotools/driver.h
+index f81e8fe..af71b98 100644
+--- a/include/adrenotools/driver.h
++++ b/include/adrenotools/driver.h
+@@ -8,6 +8,7 @@ extern "C" {
+ #endif
+ 
+ #include <stdbool.h>
++#include <stdint.h>
+ #include "priv.h"
+ 
+ /**
+@@ -30,6 +31,18 @@ extern "C" {
+  */
+ void *adrenotools_open_libvulkan(int dlopenMode, int featureFlags, const char *tmpLibDir, const char *hookLibDir, const char *customDriverDir, const char *customDriverName, const char *fileRedirectDir, void **userMappingHandle);
+ 
++/**
++ * @brief Sets the KGSL priority of the draw contexts the driver creates from now on (a vkCreateDevice creates one per queue). Only used if ADRENOTOOLS_DRIVER_CONTEXT_PRIORITY was set in `featureFlags`
++ * @param priority 1 (highest) to 15 (lowest); 0 leaves the driver's own (KGSL's default is 8). KGSL runs the contexts of a higher level first and preempts lower ones for them
++ * @note On Mali (kbase, a driver such as MaliSX2) any non-zero priority raises the contexts created meanwhile from MEDIUM to HIGH: their queue groups (CSF) or their atoms (job manager)
++ */
++void adrenotools_set_context_priority(uint32_t priority);
++
++/**
++ * @return How many draw contexts were created with a priority set through adrenotools_set_context_priority
++ */
++uint32_t adrenotools_context_priority_raised();
++
+ /**
+  * @brief Imports the given CPU mapped memory range into the GSL allocator. This should then be followed by a call to vkAllocateMemory with a matching size which will return a VkDeviceMemory view over the input region
+  * @param handle Mapping handle that was returned by adrenotools_open_libvulkan
+diff --git a/include/adrenotools/priv.h b/include/adrenotools/priv.h
+index 742d24f..32a645c 100644
+--- a/include/adrenotools/priv.h
++++ b/include/adrenotools/priv.h
+@@ -12,6 +12,7 @@ enum {
+     ADRENOTOOLS_DRIVER_CUSTOM = 1 << 0,
+     ADRENOTOOLS_DRIVER_FILE_REDIRECT = 1 << 1,
+     ADRENOTOOLS_DRIVER_GPU_MAPPING_IMPORT = 1 << 2,
++    ADRENOTOOLS_DRIVER_CONTEXT_PRIORITY = 1 << 3, //!< KGSL draw contexts (and kbase contexts) take the priority set with adrenotools_set_context_priority
+ };
+ 
+ #define ADRENOTOOLS_GPU_MAPPING_SUCCEEDED_MAGIC 0xDEADBEEF
+diff --git a/src/driver.cpp b/src/driver.cpp
+index 4ddee4a..6933f09 100644
+--- a/src/driver.cpp
++++ b/src/driver.cpp
+@@ -1,6 +1,7 @@
+ // SPDX-License-Identifier: BSD-2-Clause
+ // Copyright © 2021 Billy Laws
+ 
++#include <atomic>
+ #include <string>
+ #include <string_view>
+ #include <sys/stat.h>
+@@ -16,6 +17,12 @@
+ #include <adrenotools/driver.h>
+ #include <unistd.h>
+ 
++namespace {
++// Shared with the hooks through HookImplParams (ADRENOTOOLS_DRIVER_CONTEXT_PRIORITY).
++std::atomic<uint32_t> contextPriority{0};
++std::atomic<uint32_t> contextsRaised{0};
++}
++
+ void *adrenotools_open_libvulkan(int dlopenFlags, int featureFlags, const char *tmpLibDir, const char *hookLibDir, const char *customDriverDir, const char *customDriverName, const char *fileRedirectDir, void **userMappingHandle) {
+     // Bail out if linkernsbypass failed to load, this probably means we're on api < 28
+     if (!linkernsbypass_load_status())
+@@ -84,7 +91,8 @@ void *adrenotools_open_libvulkan(int dlopenFlags, int featureFlags, const char *
+         }
+     }()};
+ 
+-    initHookParam(new HookImplParams(featureFlags, tmpLibDir, hookLibDir, customDriverDir, customDriverName, fileRedirectDir, importMapping));
++    initHookParam(new HookImplParams(featureFlags, tmpLibDir, hookLibDir, customDriverDir, customDriverName, fileRedirectDir, importMapping,
++                                     &contextPriority, &contextsRaised));
+ 
+     // Load the libvulkan hook into the isolated namespace
+     if (!linkernsbypass_namespace_dlopen("libmain_hook.so", RTLD_GLOBAL, hookNs))
+@@ -93,6 +101,14 @@ void *adrenotools_open_libvulkan(int dlopenFlags, int featureFlags, const char *
+     return linkernsbypass_namespace_dlopen_unique("/system/lib64/libvulkan.so", tmpLibDir, dlopenFlags, hookNs);
+ }
+ 
++void adrenotools_set_context_priority(uint32_t priority) {
++    contextPriority.store(priority, std::memory_order_release);
++}
++
++uint32_t adrenotools_context_priority_raised() {
++    return contextsRaised.load(std::memory_order_acquire);
++}
++
+ bool adrenotools_import_user_mem(void *handle, void *hostPtr, uint64_t size) {
+     auto importMapping{reinterpret_cast<adrenotools_gpu_mapping *>(handle)};
+ 
+diff --git a/src/hook/CMakeLists.txt b/src/hook/CMakeLists.txt
+index ebff063..870a58e 100644
+--- a/src/hook/CMakeLists.txt
++++ b/src/hook/CMakeLists.txt
+@@ -25,3 +25,10 @@ target_compile_options(gsl_alloc_hook PRIVATE -Wall -Wextra)
+ target_link_options(gsl_alloc_hook PRIVATE -z global)
+ target_link_libraries(gsl_alloc_hook hook_impl)
+ set_target_properties(gsl_alloc_hook PROPERTIES CXX_VISIBILITY_PRESET hidden)
++
++add_library(kgsl_priority_hook SHARED kgsl_priority_hook.c)
++
++target_compile_options(kgsl_priority_hook PRIVATE -Wall -Wextra)
++target_link_options(kgsl_priority_hook PRIVATE -z global)
++target_link_libraries(kgsl_priority_hook hook_impl)
++set_target_properties(kgsl_priority_hook PROPERTIES CXX_VISIBILITY_PRESET hidden)
+diff --git a/src/hook/hook_impl.cpp b/src/hook/hook_impl.cpp
+index 50e79a9..d3f3f71 100644
+--- a/src/hook/hook_impl.cpp
++++ b/src/hook/hook_impl.cpp
+@@ -1,10 +1,12 @@
+ #include <initializer_list>
+ #include <string>
+ #include <cstdio>
++#include <atomic>
+ #include <cstring>
+ #include <dlfcn.h>
+ #include <fcntl.h>
+ #include <sys/ioctl.h>
++#include <unistd.h>
+ #include <android_linker_ns.h>
+ #include <android/dlext.h>
+ #include <android/log.h>
+@@ -86,6 +88,14 @@ __attribute__((visibility("default"))) void *hook_android_dlopen_ext(const char
+         LOGI("hook_android_dlopen_ext: applied libfile_redirect_hook");
+     }
+ 
++    if (hook_params->featureFlags & ADRENOTOOLS_DRIVER_CONTEXT_PRIORITY) {
++        // Not fatal: without it the driver's contexts keep its own priority
++        if (linkernsbypass_namespace_dlopen("libkgsl_priority_hook.so", RTLD_GLOBAL, driverNs))
++            LOGI("hook_android_dlopen_ext: applied libkgsl_priority_hook");
++        else
++            LOGI("hook_android_dlopen_ext: failed to apply libkgsl_priority_hook!");
++    }
++
+     // Use our new namespace to load the vulkan driver
+     auto newExtinfo{*extinfo};
+     newExtinfo.library_namespace = driverNs;
+@@ -169,6 +179,152 @@ __attribute__((visibility("default"))) FILE *hook_fopen(const char *filename, co
+     return fopen(replacement.c_str(), mode);
+ }
+ 
++// Whether fd is a node of the device [node] names (/dev/kgsl, /dev/mali): the
++// ioctl number alone could in principle belong to another driver.
++static bool is_device_fd(int fd, const char *node) {
++    char path[32];
++    char target[64];
++    snprintf(path, sizeof(path), "/proc/self/fd/%d", fd);
++    ssize_t length{readlink(path, target, sizeof(target) - 1)};
++    if (length <= 0)
++        return false;
++    target[length] = '\0';
++    return strstr(target, node) != nullptr;
++}
++
++static bool is_kgsl_fd(int fd) {
++    return is_device_fd(fd, "/dev/kgsl");
++}
++
++// Mali: Arm's kbase (/dev/mali0), which a driver such as MaliSX2 talks to
++// directly. kbase has no priority per context: a CSF GPU (Mali-G710 and later)
++// takes one per queue group, which the driver creates for each VkQueue in
++// vkCreateDevice, and a job-manager GPU (Bifrost, Valhall before CSF) one per
++// atom, on every submission. So the contexts created while a priority is set
++// are remembered by their file descriptor: a context's first call is
++// VERSION_CHECK, which the driver makes for a VkDevice's own context (one each)
++// in vkCreateDevice. Their queue groups are created, and their atoms
++// submitted, one level above the driver's MEDIUM: HIGH (REALTIME needs a
++// privilege). The kernel may still lower it (its priority control); a group it
++// refuses at HIGH is created as the driver asked.
++namespace {
++namespace kbase {
++constexpr uint32_t Type{0x80};
++constexpr uint32_t VersionCheckJm{0}, JobSubmit{2}, VersionCheckCsf{52}, GroupCreate{58};
++// BASE_QUEUE_GROUP_PRIORITY_*, at byte 25 of both forms of GROUP_CREATE (40 and 112 bytes)
++constexpr uint8_t GroupHigh{0}, GroupMedium{1};
++constexpr size_t GroupPriorityOffset{25};
++// BASE_JD_PRIO_*, at byte 49 of an atom that starts with its seq_nr (64 bytes, UK 11.22 on), 41 before (48, 56)
++constexpr uint8_t AtomMedium{0}, AtomHigh{1};
++struct JobSubmitArgs {
++    uint64_t addr;
++    uint32_t nr_atoms;
++    uint32_t stride;
++};
++
++// The raised contexts' descriptors, -1 for a free slot: a VkDevice holds one, and ZeroFG makes one VkDevice
++constexpr size_t RaisedSlots{8};
++std::atomic<int> raised[RaisedSlots]{-1, -1, -1, -1, -1, -1, -1, -1};
++std::atomic<uint32_t> raisedCount{0};
++
++bool is_raised(int fd) {
++    if (!raisedCount.load(std::memory_order_acquire))
++        return false;
++    for (auto &slot : raised)
++        if (slot.load(std::memory_order_acquire) == fd)
++            return true;
++    return false;
++}
++
++// A context starts on [fd]: raised if a priority is set now, otherwise not (a
++// descriptor number comes back for later contexts).
++void context_started(int fd, bool raise) {
++    for (auto &slot : raised) {
++        int expected{fd};
++        if (slot.compare_exchange_strong(expected, -1, std::memory_order_acq_rel))
++            raisedCount.fetch_sub(1, std::memory_order_acq_rel);
++    }
++    if (!raise)
++        return;
++    for (auto &slot : raised) {
++        int expected{-1};
++        if (slot.compare_exchange_strong(expected, fd, std::memory_order_acq_rel)) {
++            raisedCount.fetch_add(1, std::memory_order_acq_rel);
++            if (hook_params->contextsRaised)
++                hook_params->contextsRaised->fetch_add(1, std::memory_order_acq_rel);
++            LOGI("hook_ioctl: kbase context on fd %d raised to HIGH", fd);
++            return;
++        }
++    }
++    LOGI("hook_ioctl: no slot left to raise the kbase context on fd %d", fd);
++}
++
++int hook(int fd, int request, void *arg) {
++    const uint32_t nr{_IOC_NR(static_cast<uint32_t>(request))};
++    if (nr == VersionCheckJm || nr == VersionCheckCsf) {
++        if (is_device_fd(fd, "/dev/mali"))
++            context_started(fd, hook_params->contextPriority->load(std::memory_order_acquire) != 0);
++        return ioctl(fd, request, arg);
++    }
++    if (nr == GroupCreate && arg && _IOC_SIZE(static_cast<uint32_t>(request)) > GroupPriorityOffset && is_raised(fd)) {
++        auto priority{reinterpret_cast<uint8_t *>(arg) + GroupPriorityOffset};
++        const uint8_t own{*priority};
++        if (own == GroupMedium) {
++            *priority = GroupHigh;
++            int ret{ioctl(fd, request, arg)};
++            if (ret != 0) {
++                *priority = own;
++                ret = ioctl(fd, request, arg);
++                LOGI("hook_ioctl: kbase refused a HIGH queue group on fd %d, created at MEDIUM (ret %d)", fd, ret);
++            } else {
++                LOGI("hook_ioctl: kbase queue group created at HIGH on fd %d", fd);
++            }
++            return ret;
++        }
++    }
++    if (nr == JobSubmit && arg && is_raised(fd)) {
++        // HIGH is a valid atom priority on every kbase that has priorities, so
++        // no atom fails for it (a failed submission is never repeated: atoms
++        // before the failing one went in).
++        auto submit{reinterpret_cast<JobSubmitArgs *>(arg)};
++        if (submit->addr && submit->stride >= 48) {
++            const size_t offset{submit->stride >= 64 ? size_t{49} : size_t{41}};
++            auto atoms{reinterpret_cast<uint8_t *>(static_cast<uintptr_t>(submit->addr))};
++            for (uint32_t i = 0; i < submit->nr_atoms; ++i) {
++                uint8_t &prio{atoms[static_cast<size_t>(i) * submit->stride + offset]};
++                if (prio == AtomMedium)
++                    prio = AtomHigh;
++            }
++        }
++    }
++    return ioctl(fd, request, arg);
++}
++} // namespace kbase
++} // namespace
++
++// Every ioctl the driver makes passes here; only while a priority is set are
++// contexts changed: a KGSL draw context's priority field at its creation, and
++// kbase contexts (above).
++__attribute__((visibility("default"))) int hook_ioctl(int fd, int request, void *arg) {
++    if (_IOC_TYPE(static_cast<uint32_t>(request)) == kbase::Type && hook_params && hook_params->contextPriority)
++        return kbase::hook(fd, request, arg);
++    if (static_cast<uint32_t>(request) == static_cast<uint32_t>(IOCTL_KGSL_DRAWCTXT_CREATE) && arg &&
++        hook_params && hook_params->contextPriority) {
++        uint32_t priority{hook_params->contextPriority->load(std::memory_order_acquire)};
++        if (priority && is_kgsl_fd(fd)) {
++            auto create{reinterpret_cast<kgsl_drawctxt_create *>(arg)};
++            create->flags = (create->flags & ~KGSL_CONTEXT_PRIORITY_MASK) |
++                            ((priority << KGSL_CONTEXT_PRIORITY_SHIFT) & KGSL_CONTEXT_PRIORITY_MASK);
++            int ret{ioctl(fd, request, arg)};
++            if (!ret && hook_params->contextsRaised)
++                hook_params->contextsRaised->fetch_add(1, std::memory_order_acq_rel);
++            LOGI("hook_ioctl: draw context %u created at KGSL priority %u (ret %d)", create->drawctxt_id, priority, ret);
++            return ret;
++        }
++    }
++    return ioctl(fd, request, arg);
++}
++
+ static constexpr uintptr_t GslMemDescImportedPrivMagic{0xdeadb33f};
+ struct GslMemDesc {
+     void *hostptr;
+diff --git a/src/hook/hook_impl.h b/src/hook/hook_impl.h
+index 2ce2471..0bd04ed 100644
+--- a/src/hook/hook_impl.h
++++ b/src/hook/hook_impl.h
+@@ -24,6 +24,8 @@ int hook_gsl_memory_alloc_pure_64(uint64_t size, uint32_t flags, void *memDesc);
+ 
+ int hook_gsl_memory_free_pure(void *memDesc);
+ 
++int hook_ioctl(int fd, int request, void *arg);
++
+ #ifdef __cplusplus
+ }
+ #endif
+diff --git a/src/hook/hook_impl_params.h b/src/hook/hook_impl_params.h
+index 8a3bd16..5dae899 100644
+--- a/src/hook/hook_impl_params.h
++++ b/src/hook/hook_impl_params.h
+@@ -3,6 +3,7 @@
+ 
+ #pragma once
+ 
++#include <atomic>
+ #include <string>
+ #include <adrenotools/priv.h>
+ 
+@@ -18,14 +19,19 @@ struct HookImplParams {
+     std::string customDriverName;
+     std::string fileRedirectDir;
+     adrenotools_gpu_mapping *nextGpuMapping;
++    std::atomic<uint32_t> *contextPriority; //!< KGSL priority for draw contexts created now (0: the driver's own)
++    std::atomic<uint32_t> *contextsRaised; //!< Draw contexts created with such a priority
+ 
+     HookImplParams(int featureFlags, const char *tmpLibDir, const char *hookLibDir, const char *customDriverDir,
+-                  const char *customDriverName, const char *fileRedirectDir, adrenotools_gpu_mapping *nextGpuMapping)
++                  const char *customDriverName, const char *fileRedirectDir, adrenotools_gpu_mapping *nextGpuMapping,
++                  std::atomic<uint32_t> *contextPriority = nullptr, std::atomic<uint32_t> *contextsRaised = nullptr)
+         : featureFlags(featureFlags),
+           tmpLibDir(tmpLibDir ? tmpLibDir : ""),
+           hookLibDir(hookLibDir),
+           customDriverDir(customDriverDir ? customDriverDir : ""),
+           customDriverName(customDriverName ? customDriverName : ""),
+           fileRedirectDir(fileRedirectDir ? fileRedirectDir : ""),
+-          nextGpuMapping(nextGpuMapping) {}
++          nextGpuMapping(nextGpuMapping),
++          contextPriority(contextPriority),
++          contextsRaised(contextsRaised) {}
+ };
+diff --git a/src/hook/kgsl_priority_hook.c b/src/hook/kgsl_priority_hook.c
+new file mode 100644
+index 0000000..3771d71
+--- /dev/null
++++ b/src/hook/kgsl_priority_hook.c
+@@ -0,0 +1,19 @@
++// SPDX-License-Identifier: BSD-2-Clause
++#include <stdarg.h>
++#include "hook_impl.h"
++
++// Loaded global into the driver's namespace: the driver's ioctl calls land
++// here and are forwarded exactly as bionic's own ioctl forwards them
++// (libc/bionic/ioctl.cpp reads one void* with va_arg unconditionally and
++// passes it to __ioctl), so this adds no read bionic does not already make.
++// arm64 only (adrenotools refuses other ABIs): the third argument travels in
++// x2 whether or not the caller passed one. hook_ioctl touches the argument
++// only for IOCTL_KGSL_DRAWCTXT_CREATE on a KGSL device, which always carries
++// a pointer.
++__attribute__((visibility("default"))) int ioctl(int fd, int request, ...) {
++	va_list args;
++	va_start(args, request);
++	void *arg = va_arg(args, void *);
++	va_end(args);
++	return hook_ioctl(fd, request, arg);
++}

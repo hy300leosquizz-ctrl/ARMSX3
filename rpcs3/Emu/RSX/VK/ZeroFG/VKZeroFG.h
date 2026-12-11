@@ -89,6 +89,11 @@ namespace VKZeroFG
 	/// True while device B and the engine are up.
 	bool IsActive();
 
+	/// The JNI glue's adrenotools priority hook (adrenotools_set_context_priority and
+	/// adrenotools_context_priority_raised), which device B's creation raises its GPU priority with.
+	/// Null for none.
+	void SetGpuPriorityHook(void (*set)(u32), u32 (*raised)());
+
 	/// True once ZeroFG, switched on, is known not to run in this session: device B, the handoff or
 	/// the presenter could not be made, or it failed open for good. Takes no lock: the app reads it
 	/// to stop asking the display for its highest refresh.

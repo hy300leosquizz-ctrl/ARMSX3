@@ -9108,6 +9108,12 @@ extern "C" void _armsx3_reportDriverProblem(std::string message) {
   armsx3_android.error("%s", message);
 }
 
+// The glue's adrenotools priority hook, for ZeroFG's own Vulkan device (VKZeroFG::SetGpuPriorityHook).
+// adrenotools stays out of the core: it gets the two functions, not the library.
+extern "C" void _armsx3_setGpuPriorityHook(void (*set)(uint32_t), uint32_t (*raised)()) {
+  VKZeroFG::SetGpuPriorityHook(set, raised);
+}
+
 // Custom Vulkan driver (adrenotools).
 //
 // SPLIT OF RESPONSIBILITY: the JNI glue (native-lib.cpp) is what calls

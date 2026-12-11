@@ -176,6 +176,7 @@ struct CoreApi {
   std::string (*getVersion)();
   void *(*setCustomDriver)(void *driverHandle);
   void (*reportDriverProblem)(std::string message);
+  void (*setGpuPriorityHook)(void (*set)(uint32_t), uint32_t (*raised)());
   bool (*saveState)();
   bool (*loadState)(unsigned int index);
   bool (*hasState)(unsigned int index);
@@ -387,6 +388,7 @@ struct CoreLibrary : CoreApi {
     result.getVersion = reinterpret_cast<decltype(getVersion)>(dlsym(handle, "_armsx3_getVersion"));
     result.setCustomDriver = reinterpret_cast<decltype(setCustomDriver)>(dlsym(handle, "_armsx3_setCustomDriver"));
     result.reportDriverProblem = reinterpret_cast<decltype(reportDriverProblem)>(dlsym(handle, "_armsx3_reportDriverProblem"));
+    result.setGpuPriorityHook = reinterpret_cast<decltype(setGpuPriorityHook)>(dlsym(handle, "_armsx3_setGpuPriorityHook"));
     result.saveState = reinterpret_cast<decltype(saveState)>(dlsym(handle, "_armsx3_saveState"));
     result.loadState = reinterpret_cast<decltype(loadState)>(dlsym(handle, "_armsx3_loadState"));
     result.hasState = reinterpret_cast<decltype(hasState)>(dlsym(handle, "_armsx3_hasState"));
@@ -431,6 +433,13 @@ extern "C" JNIEXPORT jboolean JNICALL
 Java_com_armsx3_core_ARMSX3_openLibrary(JNIEnv *env, jobject, jstring path) {
   if (auto library = CoreLibrary::Open(unwrap(env, path).c_str())) {
     coreLib = std::move(*library);
+#if defined(__aarch64__) && defined(ARMSX3_ADRENOTOOLS_PRIORITY)
+    // ZeroFG raises its own Vulkan device's GPU priority through the adrenotools hook (see
+    // CMakeLists.txt), which only this library links. It takes effect for a custom driver.
+    if (coreLib.setGpuPriorityHook != nullptr) {
+      coreLib.setGpuPriorityHook(&adrenotools_set_context_priority, &adrenotools_context_priority_raised);
+    }
+#endif
     return true;
   }
 
@@ -1641,9 +1650,16 @@ Java_com_armsx3_core_ARMSX3_setCustomDriver(JNIEnv *env, jobject, jstring jpath,
         }
       }
 
+      // The priority hook passes every other ioctl through unchanged, and changes nothing
+      // until ZeroFG sets a priority around its own vkCreateDevice.
+#if defined(ARMSX3_ADRENOTOOLS_PRIORITY)
+      constexpr int driver_features = ADRENOTOOLS_DRIVER_CUSTOM | ADRENOTOOLS_DRIVER_CONTEXT_PRIORITY;
+#else
+      constexpr int driver_features = ADRENOTOOLS_DRIVER_CUSTOM;
+#endif
       ::dlerror();
       loader = adrenotools_open_libvulkan(
-              RTLD_NOW, ADRENOTOOLS_DRIVER_CUSTOM, nullptr, (hookDir + "/").c_str(),
+              RTLD_NOW, driver_features, nullptr, (hookDir + "/").c_str(),
               (path + "/").c_str(), libraryName.c_str(), nullptr, nullptr);
 
       if (loader == nullptr || !custom_driver_loaded(loader, path + "/" + libraryName)) {

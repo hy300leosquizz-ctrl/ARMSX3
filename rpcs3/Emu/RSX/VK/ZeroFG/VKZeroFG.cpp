@@ -136,6 +136,26 @@ namespace vk::FidelityFX
 	void rcas_constants(u32 (&out)[8]);
 }
 
+namespace VKZeroFG
+{
+	namespace
+	{
+		std::atomic<void (*)(u32)> s_set_gpu_priority{nullptr};
+		std::atomic<u32 (*)()> s_gpu_priority_raised{nullptr};
+
+		std::pair<void (*)(u32), u32 (*)()> GpuPriorityHook()
+		{
+			return {s_set_gpu_priority.load(std::memory_order_acquire), s_gpu_priority_raised.load(std::memory_order_acquire)};
+		}
+	}
+
+	void SetGpuPriorityHook(void (*set)(u32), u32 (*raised)())
+	{
+		s_gpu_priority_raised.store(raised, std::memory_order_release);
+		s_set_gpu_priority.store(set, std::memory_order_release);
+	}
+}
+
 // Device A's queue is the renderer's, which the offloader and guest threads flushing the texture
 // cache submit to as well, under this lock (VKHelpers.h, not included here: this file builds against
 // the kit's Vulkan headers). Every submit to that queue and every vkDeviceWaitIdle on device A takes
@@ -954,17 +974,19 @@ namespace VKZeroFG
 			device_info.pQueueCreateInfos = &queue_info;
 			device_info.enabledExtensionCount = static_cast<u32>(enabled_extensions.size());
 			device_info.ppEnabledExtensionNames = enabled_extensions.data();
-#if defined(ARMSX2_USE_ADRENOTOOLS)
-			// Device B asks KGSL for a higher priority than the game's (KGSL's default is 8): on a
-			// saturated GPU its small work then runs first instead of waiting behind the game's frames
-			// and completing in clumps (a copy of 8 ms took 40-170 ms in another emulator). Turnip
-			// creates its KGSL draw contexts without one, so the adrenotools hook (loaded with the
-			// custom driver while ZeroFG is on, VKLoader) sets it during this call. 4 is the second of
-			// KGSL's four levels: above the game, below the top level.
+			// Device B asks the kernel for a higher GPU priority than the game's: on a saturated GPU
+			// its small work then runs first instead of waiting behind the game's frames and
+			// completing in clumps (a copy of 8 ms took 40-170 ms in another emulator). Turnip and
+			// MaliSX2 create their kernel contexts without one, so the adrenotools hook the JNI glue
+			// loads with a custom driver (libadrenotools-priority.patch) sets it during this call: on
+			// KGSL 4, the second of its four levels (above the game's 8, below the top level); on
+			// Mali's kbase HIGH for the queue groups (CSF) or atoms (job manager), the game's being
+			// MEDIUM. Without the hook (the system driver, or a glue built without it) nothing changes.
 			constexpr u32 KGSL_CONTEXT_PRIORITY = 4;
-			const u32 kgsl_raised_before = adrenotools_context_priority_raised();
-			adrenotools_set_context_priority(KGSL_CONTEXT_PRIORITY);
-#endif
+			const auto [set_gpu_priority, gpu_priority_raised] = GpuPriorityHook();
+			const u32 kgsl_raised_before = gpu_priority_raised ? gpu_priority_raised() : 0;
+			if (set_gpu_priority)
+				set_gpu_priority(KGSL_CONTEXT_PRIORITY);
 			VkResult result = s.ifn.CreateDevice(s.physical_device, &device_info, nullptr, &s.device);
 			const char* global_priority_state = global_priority ? "high" : "unsupported";
 			if (global_priority && (result == VK_ERROR_NOT_PERMITTED_KHR || result == VK_ERROR_INITIALIZATION_FAILED))
@@ -975,12 +997,10 @@ namespace VKZeroFG
 				queue_info.pNext = nullptr;
 				result = s.ifn.CreateDevice(s.physical_device, &device_info, nullptr, &s.device);
 			}
-#if defined(ARMSX2_USE_ADRENOTOOLS)
-			adrenotools_set_context_priority(0);
-			const u32 kgsl_raised = adrenotools_context_priority_raised() - kgsl_raised_before;
-#else
-			const u32 kgsl_raised = 0;
-#endif
+			if (set_gpu_priority)
+				set_gpu_priority(0);
+			// KGSL draw contexts or kbase contexts (the log keeps the KGSL name).
+			const u32 kgsl_raised = gpu_priority_raised ? gpu_priority_raised() - kgsl_raised_before : 0;
 			if (result != VK_SUCCESS)
 			{
 				s.device = VK_NULL_HANDLE;
